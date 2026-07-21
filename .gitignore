@@ -1,0 +1,11 @@
+# Generated build artifacts
+/bin/
+
+# Local configuration and secrets
+config.local.yaml
+.env
+
+# IDE and OS files
+.DS_Store
+.idea/
+.vscode/

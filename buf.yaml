@@ -1,0 +1,17 @@
+version: v2
+modules:
+  - path: proto
+    lint:
+      use:
+        - STANDARD
+      # The storage/v2 protos are vendored verbatim from jaeger-idl and follow
+      # Jaeger's wire conventions (unsuffixed service names, TracesData reused as
+      # a streaming response), which diverge from buf's naming standards. We must
+      # not "fix" them without breaking Jaeger compatibility, so they are excluded.
+      ignore:
+        - proto/storage/v2
+deps:
+  - buf.build/opentelemetry/opentelemetry
+breaking:
+  use:
+    - FILE
