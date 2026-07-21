@@ -1,0 +1,13 @@
+# Example configuration for the Jaeger StarRocks adapter.
+# Copy to config.local.yaml and edit; config.local.yaml is git-ignored.
+grpc:
+  addr: ":17271"
+http:
+  addr: ":14270"
+starrocks:
+  host: "127.0.0.1"
+  mysql_port: 9030
+  http_port: 8030
+  user: "root"
+  password: ""
+  database: "jaeger"

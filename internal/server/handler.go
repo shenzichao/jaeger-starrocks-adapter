@@ -1,0 +1,141 @@
+package server
+
+import (
+	"context"
+
+	storagev2 "github.com/shenzichao/jaeger-starrocks-adapter/internal/proto/storagev2"
+	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/api/depstore"
+	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/api/tracestore"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	v1 "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Handler implements the three gRPC services exposed by the adapter on a single
+// grpc.Server: the OTLP TraceService (writes), the Jaeger TraceReader (reads),
+// and the Jaeger DependencyReader (dependency reads). It delegates to the
+// storage seam so later tickets can swap the stub store for a real StarRocks
+// implementation without touching the wire layer.
+type Handler struct {
+	storagev2.UnimplementedTraceReaderServer
+	storagev2.UnimplementedDependencyReaderServer
+	ptraceotlp.UnimplementedGRPCServer
+
+	traceReader tracestore.Reader
+	traceWriter tracestore.Writer
+	depReader   depstore.Reader
+}
+
+func NewHandler(traceReader tracestore.Reader, traceWriter tracestore.Writer, depReader depstore.Reader) *Handler {
+	return &Handler{
+		traceReader: traceReader,
+		traceWriter: traceWriter,
+		depReader:   depReader,
+	}
+}
+
+// Export is the OTLP TraceService write surface.
+func (h *Handler) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	if err := h.traceWriter.WriteTraces(ctx, req.Traces()); err != nil {
+		return ptraceotlp.NewExportResponse(), status.Error(codes.Internal, err.Error())
+	}
+	return ptraceotlp.NewExportResponse(), nil
+}
+
+func (h *Handler) GetServices(ctx context.Context, _ *storagev2.GetServicesRequest) (*storagev2.GetServicesResponse, error) {
+	services, err := h.traceReader.GetServices(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &storagev2.GetServicesResponse{Services: services}, nil
+}
+
+func (h *Handler) GetOperations(ctx context.Context, req *storagev2.GetOperationsRequest) (*storagev2.GetOperationsResponse, error) {
+	ops, err := h.traceReader.GetOperations(ctx, tracestore.OperationQueryParams{
+		ServiceName: req.GetService(),
+		SpanKind:    req.GetSpanKind(),
+	})
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	out := make([]*storagev2.Operation, 0, len(ops))
+	for _, op := range ops {
+		out = append(out, &storagev2.Operation{Name: op.Name, SpanKind: op.SpanKind})
+	}
+	return &storagev2.GetOperationsResponse{Operations: out}, nil
+}
+
+func (h *Handler) FindTraceIDs(ctx context.Context, req *storagev2.FindTraceIDsRequest) (*storagev2.FindTraceIDsResponse, error) {
+	var ids []*storagev2.FoundTraceID
+	for batch, err := range h.traceReader.FindTraceIDs(ctx, toTraceQueryParams(req.GetQuery())) {
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		for _, found := range batch {
+			ids = append(ids, &storagev2.FoundTraceID{
+				TraceId: found.TraceID[:],
+				Start:   timestamppb.New(found.Start),
+				End:     timestamppb.New(found.End),
+			})
+		}
+	}
+	return &storagev2.FindTraceIDsResponse{TraceIds: ids}, nil
+}
+
+// GetTraces returns an empty stream in T01: the stub store holds no data, so
+// there is nothing to send. Wiring the store + the ptrace->OTLP-proto stream
+// conversion lands in T02 (GetTrace closed loop).
+func (h *Handler) GetTraces(*storagev2.GetTracesRequest, grpc.ServerStreamingServer[v1.TracesData]) error {
+	return nil
+}
+
+// FindTraces returns an empty stream in T01; see GetTraces.
+func (h *Handler) FindTraces(*storagev2.FindTracesRequest, grpc.ServerStreamingServer[v1.TracesData]) error {
+	return nil
+}
+
+// FindTraceSummaries is intentionally not overridden: the embedded
+// UnimplementedTraceReaderServer returns codes.Unimplemented, which is the
+// contract a remote storage backend must honor when it does not implement the
+// optional summary RPC.
+
+func (h *Handler) GetDependencies(ctx context.Context, req *storagev2.GetDependenciesRequest) (*storagev2.GetDependenciesResponse, error) {
+	params := depstore.QueryParameters{}
+	if ts := req.GetStartTime(); ts != nil {
+		params.StartTime = ts.AsTime()
+	}
+	if ts := req.GetEndTime(); ts != nil {
+		params.EndTime = ts.AsTime()
+	}
+	deps, err := h.depReader.GetDependencies(ctx, params)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &storagev2.GetDependenciesResponse{Dependencies: deps}, nil
+}
+
+func toTraceQueryParams(q *storagev2.TraceQueryParameters) tracestore.TraceQueryParams {
+	params := tracestore.TraceQueryParams{
+		ServiceName:   q.GetServiceName(),
+		OperationName: q.GetOperationName(),
+		Attributes:    pcommon.NewMap(),
+		SearchDepth:   int(q.GetSearchDepth()),
+	}
+	if ts := q.GetStartTimeMin(); ts != nil {
+		params.StartTimeMin = ts.AsTime()
+	}
+	if ts := q.GetStartTimeMax(); ts != nil {
+		params.StartTimeMax = ts.AsTime()
+	}
+	if d := q.GetDurationMin(); d != nil {
+		params.DurationMin = d.AsDuration()
+	}
+	if d := q.GetDurationMax(); d != nil {
+		params.DurationMax = d.AsDuration()
+	}
+	return params
+}

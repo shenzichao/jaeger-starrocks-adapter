@@ -1,0 +1,13 @@
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: .
+    opt:
+      - paths=import
+      - module=github.com/shenzichao/jaeger-starrocks-adapter
+  - local: protoc-gen-go-grpc
+    out: .
+    opt:
+      - paths=import
+      - module=github.com/shenzichao/jaeger-starrocks-adapter
+      - require_unimplemented_servers=true
