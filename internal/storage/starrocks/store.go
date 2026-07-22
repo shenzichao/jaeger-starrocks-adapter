@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -163,6 +164,33 @@ type streamLoadResponse struct {
 	Message string `json:"Message"`
 }
 
+// ErrIndexInconsistent is returned by GetTraces when the trace index points at
+// days for a trace but no spans are found in the authoritative span table,
+// indicating a corrupt/stale index. It is a diagnosable result, not a silent
+// incomplete trace.
+var ErrIndexInconsistent = errors.New("starrocks: trace index inconsistent with span table")
+
+// RebuildTraceIndex reconstructs jaeger_trace_index rows for a tenant and time
+// range from the authoritative jaeger_spans table, aggregating min start, max
+// end, and the distinct service set per (tenant, trace, day). Idempotent:
+// re-running produces the same rows via PK upsert.
+func RebuildTraceIndex(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
+	_, err := db.ExecContext(ctx, `
+INSERT INTO jaeger_trace_index (tenant_id, trace_id_hi, trace_id_lo, span_day, start_time_unix_nano, end_time_unix_nano, service_names)
+SELECT tenant_id, trace_id_hi, trace_id_lo, span_day,
+       MIN(start_time_unix_nano),
+       MAX(start_time_unix_nano + duration_nano),
+       CONCAT('[', GROUP_CONCAT(DISTINCT CONCAT('"', service_name, '"')), ']')
+FROM jaeger_spans
+WHERE tenant_id = ? AND start_time_unix_nano >= ? AND start_time_unix_nano <= ?
+GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day`,
+		tenant, startUnixNano, endUnixNano)
+	if err != nil {
+		return fmt.Errorf("rebuild trace index: %w", err)
+	}
+	return nil
+}
+
 // ---------- Read ----------
 
 func (s *Store) GetTraces(ctx context.Context, params ...tracestore.GetTraceParams) iter.Seq2[[]ptrace.Traces, error] {
@@ -271,6 +299,12 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant s
 	}
 	if err := spanRows.Err(); err != nil {
 		return ptrace.NewTraces(), err
+	}
+	if td.SpanCount() == 0 {
+		// Index pointed at days for this trace but no spans were found: the
+		// trace index is inconsistent with the authoritative span table. Return
+		// a diagnosable error rather than a silently incomplete (empty) trace.
+		return ptrace.NewTraces(), ErrIndexInconsistent
 	}
 	return td, nil
 }
