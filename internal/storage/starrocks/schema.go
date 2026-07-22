@@ -1,0 +1,188 @@
+package starrocks
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+)
+
+// DefaultTenant is the stable tenant used when no tenant is derived from the
+// request context. Single-tenant deployments still carry it on every row and
+// every query so the schema does not fork for multi-tenancy later.
+const DefaultTenant = "default"
+
+const defaultDatabase = "jaeger"
+
+// ---------- Trace/Span ID encoding ----------
+// Trace IDs are 16 bytes; stored as two signed int64 (hi, lo) in big-endian
+// (fixed endianness) for lossless round-trip. Span IDs are 8 bytes -> int64.
+
+func traceIDToHiLo(tid pcommon.TraceID) (hi int64, lo int64) {
+	return int64(binary.BigEndian.Uint64(tid[:8])), int64(binary.BigEndian.Uint64(tid[8:]))
+}
+
+func hiLoToTraceID(hi, lo int64) pcommon.TraceID {
+	var tid pcommon.TraceID
+	binary.BigEndian.PutUint64(tid[:8], uint64(hi))
+	binary.BigEndian.PutUint64(tid[8:], uint64(lo))
+	return tid
+}
+
+func spanIDToInt64(sid pcommon.SpanID) int64 {
+	return int64(binary.BigEndian.Uint64(sid[:]))
+}
+
+func int64ToSpanID(id int64) pcommon.SpanID {
+	var sid pcommon.SpanID
+	binary.BigEndian.PutUint64(sid[:], uint64(id))
+	return sid
+}
+
+// ---------- DDL ----------
+// No topology-specific properties (no replication_num, no storage_volume): the
+// DDL works unchanged in both shared-nothing and shared-data deployments.
+
+const schemaVersionsDDL = `
+CREATE TABLE IF NOT EXISTS schema_versions (
+  version              BIGINT NOT NULL,
+  applied_at_unix_nano BIGINT NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (version)
+DISTRIBUTED BY HASH(version) BUCKETS 1
+`
+
+const spansDDL = `
+CREATE TABLE IF NOT EXISTS jaeger_spans (
+  span_day             DATE     NOT NULL,
+  tenant_id            VARCHAR(64) NOT NULL,
+  trace_id_hi          BIGINT   NOT NULL,
+  trace_id_lo          BIGINT   NOT NULL,
+  span_id              BIGINT   NOT NULL,
+  parent_span_id       BIGINT   NOT NULL,
+  start_time_unix_nano BIGINT   NOT NULL,
+  duration_nano        BIGINT   NOT NULL,
+  service_name         VARCHAR(256) NOT NULL,
+  operation_name       VARCHAR(256) NOT NULL,
+  span_kind            INT      NOT NULL,
+  status_code          INT      NOT NULL,
+  status_message       VARCHAR(1024) NOT NULL,
+  trace_state          VARCHAR(256) NOT NULL,
+  flags                INT      NOT NULL,
+  resource_attrs       JSON     NOT NULL,
+  span_attrs           JSON     NOT NULL,
+  events               JSON     NOT NULL,
+  links                JSON     NOT NULL,
+  scope_name           VARCHAR(256) NOT NULL,
+  scope_version        VARCHAR(256) NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (span_day, tenant_id, trace_id_hi, trace_id_lo, span_id)
+PARTITION BY date_trunc('day', span_day)
+DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
+`
+
+const traceIndexDDL = `
+CREATE TABLE IF NOT EXISTS jaeger_trace_index (
+  tenant_id            VARCHAR(64) NOT NULL,
+  trace_id_hi          BIGINT   NOT NULL,
+  trace_id_lo          BIGINT   NOT NULL,
+  span_day             DATE     NOT NULL,
+  start_time_unix_nano BIGINT   NOT NULL,
+  end_time_unix_nano   BIGINT   NOT NULL,
+  service_names        JSON     NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (tenant_id, trace_id_hi, trace_id_lo, span_day)
+DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
+`
+
+type migration struct {
+	version int64
+	stmts   []string
+}
+
+var migrations = []migration{
+	{version: 1, stmts: []string{spansDDL, traceIndexDDL}},
+}
+
+// Migrate applies all pending schema versions idempotently. Re-running does not
+// destroy existing data: tables use CREATE TABLE IF NOT EXISTS and each version
+// is recorded in schema_versions, so applied versions are skipped.
+func Migrate(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, schemaVersionsDDL); err != nil {
+		return fmt.Errorf("create schema_versions: %w", err)
+	}
+	for _, m := range migrations {
+		applied, err := versionApplied(ctx, db, m.version)
+		if err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
+		for _, stmt := range m.stmts {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration %d: %w", m.version, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx,
+			"INSERT INTO schema_versions (version, applied_at_unix_nano) VALUES (?, ?)",
+			m.version, time.Now().UnixNano()); err != nil {
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}
+
+func versionApplied(ctx context.Context, db *sql.DB, version int64) (bool, error) {
+	var one int
+	err := db.QueryRowContext(ctx,
+		"SELECT 1 FROM schema_versions WHERE version = ?", version).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check migration %d: %w", version, err)
+	}
+	return true, nil
+}
+
+// NewDB opens a connection pool to the StarRocks FE MySQL port, creating the
+// target database if it does not yet exist.
+func NewDB(ctx context.Context, cfg Config) (*sql.DB, error) {
+	dbName := cfg.Database
+	if dbName == "" {
+		dbName = defaultDatabase
+	}
+
+	admin, err := sql.Open("mysql", adminDSN(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("open admin connection: %w", err)
+	}
+	defer admin.Close()
+	if _, err := admin.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", dbName)); err != nil {
+		return nil, fmt.Errorf("create database %s: %w", dbName, err)
+	}
+
+	db, err := sql.Open("mysql", dbDSN(cfg, dbName))
+	if err != nil {
+		return nil, fmt.Errorf("open db connection: %w", err)
+	}
+	return db, nil
+}
+
+func adminDSN(cfg Config) string {
+	return fmt.Sprintf(
+		"%s:%s@tcp(%s:%d)/?timeout=3s&readTimeout=10s&parseTime=true&interpolateParams=true",
+		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort,
+	)
+}
+
+func dbDSN(cfg Config, dbName string) string {
+	return fmt.Sprintf(
+		"%s:%s@tcp(%s:%d)/%s?timeout=3s&readTimeout=30s&parseTime=true&interpolateParams=true",
+		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort, dbName,
+	)
+}
