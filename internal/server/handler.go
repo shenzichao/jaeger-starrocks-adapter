@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 
 	storagev2 "github.com/shenzichao/jaeger-starrocks-adapter/internal/proto/storagev2"
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/api/depstore"
@@ -41,6 +42,9 @@ func NewHandler(traceReader tracestore.Reader, traceWriter tracestore.Writer, de
 // Export is the OTLP TraceService write surface.
 func (h *Handler) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
 	if err := h.traceWriter.WriteTraces(ctx, req.Traces()); err != nil {
+		if errors.Is(err, tracestore.ErrInvalidSpan) {
+			return ptraceotlp.NewExportResponse(), status.Error(codes.InvalidArgument, err.Error())
+		}
 		return ptraceotlp.NewExportResponse(), status.Error(codes.Internal, err.Error())
 	}
 	return ptraceotlp.NewExportResponse(), nil

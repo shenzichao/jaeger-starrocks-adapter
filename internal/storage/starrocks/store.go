@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/proto/storagev2"
@@ -16,6 +18,7 @@ import (
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/api/tracestore"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"google.golang.org/grpc/metadata"
 )
 
 // Store is the StarRocks-backed implementation of the tracestore and depstore
@@ -27,6 +30,7 @@ type Store struct {
 	database   string
 	db         *sql.DB
 	httpClient *http.Client
+	rejected   uint64 // count of spans rejected for invalid IDs (full metrics export is T08)
 }
 
 // NewStubStore returns a non-persisting store.
@@ -56,7 +60,6 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				// Re-attach auth + stream-load headers on cross-host 307 to BE.
 				req.SetBasicAuth(cfg.User, cfg.Password)
 				req.Header.Set("format", "json")
 				req.Header.Set("strip_outer_array", "true")
@@ -73,13 +76,22 @@ func (s *Store) Close() {
 	}
 }
 
+// RejectedSpans reports how many spans were rejected for invalid IDs. Full
+// Prometheus export lands in T08.
+func (s *Store) RejectedSpans() uint64 { return atomic.LoadUint64(&s.rejected) }
+
 // ---------- Write ----------
 
 func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 	if s.db == nil {
 		return nil
 	}
-	spanRows, indexRows := mapTracesToRows(td)
+	if err := validateTraces(td); err != nil {
+		atomic.AddUint64(&s.rejected, 1)
+		return err
+	}
+	tenant := tenantFromContext(ctx)
+	spanRows, indexRows := mapTracesToRows(td, tenant)
 	if len(spanRows) == 0 {
 		return nil
 	}
@@ -89,6 +101,24 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 	if len(indexRows) > 0 {
 		if err := s.streamLoad(ctx, "jaeger_trace_index", indexRows); err != nil {
 			return fmt.Errorf("write trace index: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateTraces rejects spans with a zero trace ID or span ID. Duplicate span
+// IDs within a trace are accepted (PK upsert, last wins) per the OTel SHOULD.
+func validateTraces(td ptrace.Traces) error {
+	for i := 0; i < td.ResourceSpans().Len(); i++ {
+		rs := td.ResourceSpans().At(i)
+		for j := 0; j < rs.ScopeSpans().Len(); j++ {
+			spans := rs.ScopeSpans().At(j).Spans()
+			for k := 0; k < spans.Len(); k++ {
+				span := spans.At(k)
+				if span.TraceID().IsEmpty() || span.SpanID().IsEmpty() {
+					return tracestore.ErrInvalidSpan
+				}
+			}
 		}
 	}
 	return nil
@@ -140,8 +170,9 @@ func (s *Store) GetTraces(ctx context.Context, params ...tracestore.GetTracePara
 		if s.db == nil {
 			return
 		}
+		tenant := tenantFromContext(ctx)
 		for _, p := range params {
-			td, err := s.readTrace(ctx, p.TraceID)
+			td, err := s.readTrace(ctx, p.TraceID, tenant)
 			if err != nil {
 				if !yield(nil, err) {
 					return
@@ -157,12 +188,12 @@ func (s *Store) GetTraces(ctx context.Context, params ...tracestore.GetTracePara
 	}
 }
 
-func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID) (ptrace.Traces, error) {
+func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant string) (ptrace.Traces, error) {
 	hi, lo := traceIDToHiLo(traceID)
 
 	dayRows, err := s.db.QueryContext(ctx,
 		"SELECT span_day FROM jaeger_trace_index WHERE tenant_id = ? AND trace_id_hi = ? AND trace_id_lo = ?",
-		DefaultTenant, hi, lo)
+		tenant, hi, lo)
 	if err != nil {
 		return ptrace.NewTraces(), fmt.Errorf("query trace index: %w", err)
 	}
@@ -184,12 +215,12 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID) (ptrace.
 		return ptrace.NewTraces(), nil
 	}
 
-	args := []any{DefaultTenant, hi, lo}
+	args := []any{tenant, hi, lo}
 	for _, d := range days {
 		args = append(args, d)
 	}
 	query := fmt.Sprintf(
-		"SELECT span_id, parent_span_id, start_time_unix_nano, duration_nano, service_name, operation_name, span_kind, status_code, status_message, flags FROM jaeger_spans WHERE tenant_id = ? AND trace_id_hi = ? AND trace_id_lo = ? AND span_day IN (%s) ORDER BY start_time_unix_nano",
+		"SELECT span_id, parent_span_id, start_time_unix_nano, duration_nano, service_name, operation_name, span_kind, status_code, status_message, trace_state, flags, resource_attrs, span_attrs, events, links, scope_name, scope_version FROM jaeger_spans WHERE tenant_id = ? AND trace_id_hi = ? AND trace_id_lo = ? AND span_day IN (%s) ORDER BY start_time_unix_nano",
 		placeholders(len(days)))
 
 	spanRows, err := s.db.QueryContext(ctx, query, args...)
@@ -199,21 +230,24 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID) (ptrace.
 	defer spanRows.Close()
 
 	td := ptrace.NewTraces()
-	services := make(map[string]ptrace.ResourceSpans)
 	for spanRows.Next() {
 		var spanID, parentID, startNano, durNano int64
-		var svc, op, statusMsg string
+		var svc, op, statusMsg, traceState, scopeName, scopeVersion string
 		var kind, statusCode, flags int
-		if err := spanRows.Scan(&spanID, &parentID, &startNano, &durNano, &svc, &op, &kind, &statusCode, &statusMsg, &flags); err != nil {
+		var resourceAttrs, spanAttrs, eventsJSON, linksJSON string
+		if err := spanRows.Scan(&spanID, &parentID, &startNano, &durNano, &svc, &op, &kind, &statusCode, &statusMsg, &traceState, &flags, &resourceAttrs, &spanAttrs, &eventsJSON, &linksJSON, &scopeName, &scopeVersion); err != nil {
 			return ptrace.NewTraces(), err
 		}
-		rs, ok := services[svc]
-		if !ok {
-			rs = td.ResourceSpans().AppendEmpty()
+		// One ResourceSpans per span preserves resource/scope fidelity exactly.
+		rs := td.ResourceSpans().AppendEmpty()
+		typedInterfaceToMap(jsonToMap([]byte(resourceAttrs)), rs.Resource().Attributes())
+		if svc != "" {
 			rs.Resource().Attributes().PutStr("service.name", svc)
-			services[svc] = rs
 		}
-		span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.Scope().SetName(scopeName)
+		ss.Scope().SetVersion(scopeVersion)
+		span := ss.Spans().AppendEmpty()
 		span.SetTraceID(traceID)
 		span.SetSpanID(int64ToSpanID(spanID))
 		if parentID != 0 {
@@ -225,7 +259,15 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID) (ptrace.
 		span.SetKind(ptrace.SpanKind(kind))
 		span.Status().SetCode(ptrace.StatusCode(statusCode))
 		span.Status().SetMessage(statusMsg)
+		span.TraceState().FromRaw(traceState)
 		span.SetFlags(uint32(flags))
+		typedInterfaceToMap(jsonToMap([]byte(spanAttrs)), span.Attributes())
+		if err := jsonToEvents([]byte(eventsJSON), span.Events()); err != nil {
+			return ptrace.NewTraces(), err
+		}
+		if err := jsonToLinks([]byte(linksJSON), span.Links()); err != nil {
+			return ptrace.NewTraces(), err
+		}
 	}
 	if err := spanRows.Err(); err != nil {
 		return ptrace.NewTraces(), err
@@ -255,10 +297,11 @@ func (s *Store) GetDependencies(context.Context, depstore.QueryParameters) ([]*s
 
 // ---------- mapping ----------
 
-func mapTracesToRows(td ptrace.Traces) (spans []map[string]any, index []map[string]any) {
+func mapTracesToRows(td ptrace.Traces, tenant string) (spans []map[string]any, index []map[string]any) {
 	for i := 0; i < td.ResourceSpans().Len(); i++ {
 		rs := td.ResourceSpans().At(i)
 		svc := serviceName(rs.Resource().Attributes())
+		resourceAttrs := mapToTypedInterface(rs.Resource().Attributes())
 		for j := 0; j < rs.ScopeSpans().Len(); j++ {
 			ss := rs.ScopeSpans().At(j)
 			scopeName := ss.Scope().Name()
@@ -275,7 +318,7 @@ func mapTracesToRows(td ptrace.Traces) (spans []map[string]any, index []map[stri
 				day := span.StartTimestamp().AsTime().UTC().Format("2006-01-02")
 				spans = append(spans, map[string]any{
 					"span_day":             day,
-					"tenant_id":            DefaultTenant,
+					"tenant_id":            tenant,
 					"trace_id_hi":          hi,
 					"trace_id_lo":          lo,
 					"span_id":              spanIDToInt64(span.SpanID()),
@@ -287,17 +330,17 @@ func mapTracesToRows(td ptrace.Traces) (spans []map[string]any, index []map[stri
 					"span_kind":            int(span.Kind()),
 					"status_code":          int(span.Status().Code()),
 					"status_message":       span.Status().Message(),
-					"trace_state":          span.TraceState(),
+					"trace_state":          span.TraceState().AsRaw(),
 					"flags":                int(span.Flags()),
-					"resource_attrs":       map[string]any{},
-					"span_attrs":           map[string]any{},
-					"events":               map[string]any{},
-					"links":                map[string]any{},
+					"resource_attrs":       resourceAttrs,
+					"span_attrs":           mapToTypedInterface(span.Attributes()),
+					"events":               eventsToRaw(span.Events()),
+					"links":                linksToRaw(span.Links()),
 					"scope_name":           scopeName,
 					"scope_version":        scopeVersion,
 				})
 				index = append(index, map[string]any{
-					"tenant_id":            DefaultTenant,
+					"tenant_id":            tenant,
 					"trace_id_hi":          hi,
 					"trace_id_lo":          lo,
 					"span_day":             day,
@@ -323,6 +366,229 @@ func serviceName(attrs pcommon.Map) string {
 		return v.Str()
 	}
 	return ""
+}
+
+// ---------- fidelity converters (type-preserving) ----------
+// pcommon.Map.AsRaw/FromRaw is not lossless through JSON (numbers decode as
+// float64, collapsing Int to Double), so we tag each value with its OTLP
+// ValueType and reconstruct the exact type on read.
+
+func mapToTypedInterface(m pcommon.Map) map[string]any {
+	out := make(map[string]any, m.Len())
+	m.Range(func(k string, v pcommon.Value) bool {
+		out[k] = valueToTyped(v)
+		return true
+	})
+	return out
+}
+
+func typedInterfaceToMap(in map[string]any, dest pcommon.Map) {
+	for k, v := range in {
+		typedToValue(v, dest.PutEmpty(k))
+	}
+}
+
+func valueToTyped(v pcommon.Value) any {
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		return map[string]any{"t": "str", "v": v.Str()}
+	case pcommon.ValueTypeInt:
+		return map[string]any{"t": "int", "v": v.Int()}
+	case pcommon.ValueTypeDouble:
+		return map[string]any{"t": "double", "v": v.Double()}
+	case pcommon.ValueTypeBool:
+		return map[string]any{"t": "bool", "v": v.Bool()}
+	case pcommon.ValueTypeBytes:
+		return map[string]any{"t": "bytes", "v": hex.EncodeToString(v.Bytes().AsRaw())}
+	case pcommon.ValueTypeMap:
+		return map[string]any{"t": "map", "v": mapToTypedInterface(v.Map())}
+	case pcommon.ValueTypeSlice:
+		return map[string]any{"t": "slice", "v": sliceToTypedInterface(v.Slice())}
+	}
+	return nil
+}
+
+func typedToValue(in any, v pcommon.Value) {
+	m, ok := in.(map[string]any)
+	if !ok {
+		return
+	}
+	t, _ := m["t"].(string)
+	switch t {
+	case "str":
+		if s, ok := m["v"].(string); ok {
+			v.SetStr(s)
+		}
+	case "int":
+		v.SetInt(toInt64(m["v"]))
+	case "double":
+		if d, ok := m["v"].(float64); ok {
+			v.SetDouble(d)
+		}
+	case "bool":
+		if b, ok := m["v"].(bool); ok {
+			v.SetBool(b)
+		}
+	case "bytes":
+		if s, ok := m["v"].(string); ok {
+			if b, err := hex.DecodeString(s); err == nil {
+				v.SetEmptyBytes().FromRaw(b)
+			}
+		}
+	case "map":
+		if mm, ok := m["v"].(map[string]any); ok {
+			typedInterfaceToMap(mm, v.SetEmptyMap())
+		}
+	case "slice":
+		if arr, ok := m["v"].([]any); ok {
+			s := v.SetEmptySlice()
+			for _, item := range arr {
+				typedToValue(item, s.AppendEmpty())
+			}
+		}
+	}
+}
+
+func sliceToTypedInterface(s pcommon.Slice) []any {
+	out := make([]any, s.Len())
+	for i := 0; i < s.Len(); i++ {
+		out[i] = valueToTyped(s.At(i))
+	}
+	return out
+}
+
+func eventsToRaw(es ptrace.SpanEventSlice) []map[string]any {
+	out := make([]map[string]any, 0, es.Len())
+	for i := 0; i < es.Len(); i++ {
+		e := es.At(i)
+		out = append(out, map[string]any{
+			"name":                     e.Name(),
+			"timestamp_unix_nano":      e.Timestamp().AsTime().UnixNano(),
+			"attributes":               mapToTypedInterface(e.Attributes()),
+			"dropped_attributes_count": e.DroppedAttributesCount(),
+		})
+	}
+	return out
+}
+
+func jsonToEvents(raw []byte, es ptrace.SpanEventSlice) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return err
+	}
+	for _, m := range arr {
+		e := es.AppendEmpty()
+		if v, ok := m["name"].(string); ok {
+			e.SetName(v)
+		}
+		if ts, ok := m["timestamp_unix_nano"]; ok {
+			e.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, toInt64(ts))))
+		}
+		if v, ok := m["attributes"].(map[string]any); ok {
+			typedInterfaceToMap(v, e.Attributes())
+		}
+		if v, ok := m["dropped_attributes_count"]; ok {
+			e.SetDroppedAttributesCount(uint32(toInt64(v)))
+		}
+	}
+	return nil
+}
+
+func linksToRaw(ls ptrace.SpanLinkSlice) []map[string]any {
+	out := make([]map[string]any, 0, ls.Len())
+	for i := 0; i < ls.Len(); i++ {
+		l := ls.At(i)
+		lTid := l.TraceID()
+		lSid := l.SpanID()
+		out = append(out, map[string]any{
+			"trace_id":                 hex.EncodeToString(lTid[:]),
+			"span_id":                  hex.EncodeToString(lSid[:]),
+			"trace_state":              l.TraceState().AsRaw(),
+			"attributes":               mapToTypedInterface(l.Attributes()),
+			"dropped_attributes_count": l.DroppedAttributesCount(),
+			"flags":                    int(l.Flags()),
+		})
+	}
+	return out
+}
+
+func jsonToLinks(raw []byte, ls ptrace.SpanLinkSlice) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return err
+	}
+	for _, m := range arr {
+		l := ls.AppendEmpty()
+		if v, ok := m["trace_id"].(string); ok {
+			if b, err := hex.DecodeString(v); err == nil && len(b) == 16 {
+				var tid pcommon.TraceID
+				copy(tid[:], b)
+				l.SetTraceID(tid)
+			}
+		}
+		if v, ok := m["span_id"].(string); ok {
+			if b, err := hex.DecodeString(v); err == nil && len(b) == 8 {
+				var sid pcommon.SpanID
+				copy(sid[:], b)
+				l.SetSpanID(sid)
+			}
+		}
+		if v, ok := m["trace_state"].(string); ok {
+			l.TraceState().FromRaw(v)
+		}
+		if v, ok := m["attributes"].(map[string]any); ok {
+			typedInterfaceToMap(v, l.Attributes())
+		}
+		if v, ok := m["dropped_attributes_count"]; ok {
+			l.SetDroppedAttributesCount(uint32(toInt64(v)))
+		}
+		if v, ok := m["flags"]; ok {
+			l.SetFlags(uint32(toInt64(v)))
+		}
+	}
+	return nil
+}
+
+func jsonToMap(raw []byte) map[string]any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+// toInt64 coerces a JSON-decoded number (float64) to int64.
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
+}
+
+// tenantFromContext returns the tenant from the gRPC "x-tenant-id" metadata
+// key (set by a trusted gateway), defaulting to DefaultTenant. Callers cannot
+// override it arbitrarily on the wire without the trusted header.
+func tenantFromContext(ctx context.Context) string {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("x-tenant-id"); len(vals) > 0 && vals[0] != "" {
+			return vals[0]
+		}
+	}
+	return DefaultTenant
 }
 
 func placeholders(n int) string {

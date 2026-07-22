@@ -2,12 +2,17 @@ package tracestore
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
+
+// ErrInvalidSpan is returned by WriteTraces when a span has a zero trace ID or
+// span ID. Callers should map it to gRPC codes.InvalidArgument.
+var ErrInvalidSpan = errors.New("tracestore: span has zero trace ID or span ID")
 
 type GetTraceParams struct {
 	TraceID pcommon.TraceID
