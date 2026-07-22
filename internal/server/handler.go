@@ -86,15 +86,45 @@ func (h *Handler) FindTraceIDs(ctx context.Context, req *storagev2.FindTraceIDsR
 	return &storagev2.FindTraceIDsResponse{TraceIds: ids}, nil
 }
 
-// GetTraces returns an empty stream in T01: the stub store holds no data, so
-// there is nothing to send. Wiring the store + the ptrace->OTLP-proto stream
-// conversion lands in T02 (GetTrace closed loop).
-func (h *Handler) GetTraces(*storagev2.GetTracesRequest, grpc.ServerStreamingServer[v1.TracesData]) error {
+func (h *Handler) GetTraces(req *storagev2.GetTracesRequest, srv grpc.ServerStreamingServer[v1.TracesData]) error {
+	ctx := srv.Context()
+	params := make([]tracestore.GetTraceParams, 0, len(req.GetQuery()))
+	for _, p := range req.GetQuery() {
+		params = append(params, toGetTraceParams(p))
+	}
+	for batch, err := range h.traceReader.GetTraces(ctx, params...) {
+		if err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+		for _, td := range batch {
+			chunk, err := ptraceToTracesData(td)
+			if err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+			if err := srv.Send(chunk); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-// FindTraces returns an empty stream in T01; see GetTraces.
-func (h *Handler) FindTraces(*storagev2.FindTracesRequest, grpc.ServerStreamingServer[v1.TracesData]) error {
+func (h *Handler) FindTraces(req *storagev2.FindTracesRequest, srv grpc.ServerStreamingServer[v1.TracesData]) error {
+	ctx := srv.Context()
+	for batch, err := range h.traceReader.FindTraces(ctx, toTraceQueryParams(req.GetQuery())) {
+		if err != nil {
+			return status.Error(codes.Internal, err.Error())
+		}
+		for _, td := range batch {
+			chunk, err := ptraceToTracesData(td)
+			if err != nil {
+				return status.Error(codes.Internal, err.Error())
+			}
+			if err := srv.Send(chunk); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

@@ -40,6 +40,7 @@ type Server struct {
 	httpServer   *http.Server
 	httpListener net.Listener
 	health       *apphealth.Health
+	store        *starrocks.Store
 	probe        *starrocks.Probe
 
 	cancel context.CancelFunc
@@ -56,7 +57,6 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("listen http: %w", err)
 	}
 
-	store := starrocks.NewStore()
 	appHealth := apphealth.NewHealth()
 	appHealth.SetLive(true)
 
@@ -70,6 +70,13 @@ func New(cfg Config) (*Server, error) {
 		}
 	} else {
 		appHealth.SetConfig(apphealth.ConfigValid)
+	}
+
+	store, storeErr := starrocks.NewStore(context.Background(), srCfg)
+	if storeErr != nil {
+		// StarRocks not reachable; fall back to a stub store so the process
+		// still serves. The downstream readiness probe reports not-ready.
+		store = starrocks.NewStubStore()
 	}
 
 	probe := starrocks.NewProbe(srCfg)
@@ -99,6 +106,7 @@ func New(cfg Config) (*Server, error) {
 		httpServer:   httpServer,
 		httpListener: httpListener,
 		health:       appHealth,
+		store:        store,
 		probe:        probe,
 	}, nil
 }
@@ -155,6 +163,7 @@ func (s *Server) Stop() {
 	defer cancel()
 	_ = s.httpServer.Shutdown(ctx)
 	s.probe.Close()
+	s.store.Close()
 	s.wg.Wait()
 }
 
