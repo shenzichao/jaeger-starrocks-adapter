@@ -11,6 +11,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -317,12 +318,114 @@ func (s *Store) GetOperations(context.Context, tracestore.OperationQueryParams) 
 	return nil, nil
 }
 
-func (s *Store) FindTraces(context.Context, tracestore.TraceQueryParams) iter.Seq2[[]ptrace.Traces, error] {
-	return emptySeq[[]ptrace.Traces]()
+func (s *Store) FindTraces(ctx context.Context, q tracestore.TraceQueryParams) iter.Seq2[[]ptrace.Traces, error] {
+	return func(yield func([]ptrace.Traces, error) bool) {
+		ids, err := s.findTraceIDs(ctx, q)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		tenant := tenantFromContext(ctx)
+		var batch []ptrace.Traces
+		for _, f := range ids {
+			td, err := s.readTrace(ctx, f.TraceID, tenant)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if td.SpanCount() > 0 {
+				batch = append(batch, td)
+			}
+		}
+		if len(batch) > 0 {
+			yield(batch, nil)
+		}
+	}
 }
 
-func (s *Store) FindTraceIDs(context.Context, tracestore.TraceQueryParams) iter.Seq2[[]tracestore.FoundTraceID, error] {
-	return emptySeq[[]tracestore.FoundTraceID]()
+func (s *Store) FindTraceIDs(ctx context.Context, q tracestore.TraceQueryParams) iter.Seq2[[]tracestore.FoundTraceID, error] {
+	return func(yield func([]tracestore.FoundTraceID, error) bool) {
+		ids, err := s.findTraceIDs(ctx, q)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		if len(ids) > 0 {
+			yield(ids, nil)
+		}
+	}
+}
+
+// findTraceIDs runs the FindTraces query plan: span-level filters (service,
+// operation, duration) on jaeger_spans, grouped to distinct trace IDs, with the
+// trace-level time range applied as a HAVING on MIN(start_time). Results are
+// sorted by trace start DESC and limited BEFORE the caller reads full spans.
+// The service filter matches any span of the trace (not just the root).
+func (s *Store) findTraceIDs(ctx context.Context, q tracestore.TraceQueryParams) ([]tracestore.FoundTraceID, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	tenant := tenantFromContext(ctx)
+	limit := q.SearchDepth
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+
+	var sb strings.Builder
+	sb.WriteString("SELECT trace_id_hi, trace_id_lo, MIN(start_time_unix_nano) AS trace_start, MAX(start_time_unix_nano + duration_nano) AS trace_end FROM jaeger_spans WHERE tenant_id = ?")
+	args := []any{tenant}
+	if q.ServiceName != "" {
+		sb.WriteString(" AND service_name = ?")
+		args = append(args, q.ServiceName)
+	}
+	if q.OperationName != "" {
+		sb.WriteString(" AND operation_name = ?")
+		args = append(args, q.OperationName)
+	}
+	if q.DurationMin > 0 {
+		sb.WriteString(" AND duration_nano >= ?")
+		args = append(args, q.DurationMin.Nanoseconds())
+	}
+	if q.DurationMax > 0 {
+		sb.WriteString(" AND duration_nano <= ?")
+		args = append(args, q.DurationMax.Nanoseconds())
+	}
+	sb.WriteString(" GROUP BY trace_id_hi, trace_id_lo")
+	if !q.StartTimeMin.IsZero() || !q.StartTimeMax.IsZero() {
+		sb.WriteString(" HAVING 1=1")
+		if !q.StartTimeMin.IsZero() {
+			sb.WriteString(" AND trace_start >= ?")
+			args = append(args, q.StartTimeMin.UnixNano())
+		}
+		if !q.StartTimeMax.IsZero() {
+			sb.WriteString(" AND trace_start <= ?")
+			args = append(args, q.StartTimeMax.UnixNano())
+		}
+	}
+	sb.WriteString(" ORDER BY trace_start DESC LIMIT ?")
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("find traces: %w", err)
+	}
+	defer rows.Close()
+	var out []tracestore.FoundTraceID
+	for rows.Next() {
+		var hi, lo, startNano, endNano int64
+		if err := rows.Scan(&hi, &lo, &startNano, &endNano); err != nil {
+			return nil, err
+		}
+		out = append(out, tracestore.FoundTraceID{
+			TraceID: hiLoToTraceID(hi, lo),
+			Start:   time.Unix(0, startNano),
+			End:     time.Unix(0, endNano),
+		})
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GetDependencies(context.Context, depstore.QueryParameters) ([]*storagev2.Dependency, error) {
