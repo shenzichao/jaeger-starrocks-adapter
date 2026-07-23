@@ -11,6 +11,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ type Store struct {
 	db         *sql.DB
 	httpClient *http.Client
 	rejected   uint64 // count of spans rejected for invalid IDs (full metrics export is T08)
+	tagAllow   map[string]bool
 }
 
 // NewStubStore returns a non-persisting store.
@@ -59,6 +61,7 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 		config:   cfg,
 		database: dbName,
 		db:       db,
+		tagAllow: buildTagAllow(cfg.TagAllowlist),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -103,6 +106,11 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 	if len(indexRows) > 0 {
 		if err := s.streamLoad(ctx, "jaeger_trace_index", indexRows); err != nil {
 			return fmt.Errorf("write trace index: %w", err)
+		}
+	}
+	if tagRows := mapTracesToTagRows(td, tenant, s.tagAllow); len(tagRows) > 0 {
+		if err := s.streamLoad(ctx, "jaeger_tags", tagRows); err != nil {
+			return fmt.Errorf("write tags: %w", err)
 		}
 	}
 	return nil
@@ -259,6 +267,14 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant s
 	defer spanRows.Close()
 
 	td := ptrace.NewTraces()
+	// A span may have rows on multiple partitions when it was re-written across
+	// day boundaries (span_day is part of the PK). Dedup by span_id and keep
+	// the most recent row (highest start_time_unix_nano) — the tail-most upsert.
+	type latest struct {
+		startNano int64
+		render    func()
+	}
+	latestBy := map[int64]latest{}
 	for spanRows.Next() {
 		var spanID, parentID, startNano, durNano int64
 		var svc, op, statusMsg, traceState, scopeName, scopeVersion string
@@ -267,36 +283,51 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant s
 		if err := spanRows.Scan(&spanID, &parentID, &startNano, &durNano, &svc, &op, &kind, &statusCode, &statusMsg, &traceState, &flags, &resourceAttrs, &spanAttrs, &eventsJSON, &linksJSON, &scopeName, &scopeVersion); err != nil {
 			return ptrace.NewTraces(), err
 		}
-		// One ResourceSpans per span preserves resource/scope fidelity exactly.
-		rs := td.ResourceSpans().AppendEmpty()
-		typedInterfaceToMap(jsonToMap([]byte(resourceAttrs)), rs.Resource().Attributes())
-		if svc != "" {
-			rs.Resource().Attributes().PutStr("service.name", svc)
+		if prev, ok := latestBy[spanID]; ok && prev.startNano >= startNano {
+			continue
 		}
-		ss := rs.ScopeSpans().AppendEmpty()
-		ss.Scope().SetName(scopeName)
-		ss.Scope().SetVersion(scopeVersion)
-		span := ss.Spans().AppendEmpty()
-		span.SetTraceID(traceID)
-		span.SetSpanID(int64ToSpanID(spanID))
-		if parentID != 0 {
-			span.SetParentSpanID(int64ToSpanID(parentID))
-		}
-		span.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, startNano)))
-		span.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, startNano+durNano)))
-		span.SetName(op)
-		span.SetKind(ptrace.SpanKind(kind))
-		span.Status().SetCode(ptrace.StatusCode(statusCode))
-		span.Status().SetMessage(statusMsg)
-		span.TraceState().FromRaw(traceState)
-		span.SetFlags(uint32(flags))
-		typedInterfaceToMap(jsonToMap([]byte(spanAttrs)), span.Attributes())
-		if err := jsonToEvents([]byte(eventsJSON), span.Events()); err != nil {
-			return ptrace.NewTraces(), err
-		}
-		if err := jsonToLinks([]byte(linksJSON), span.Links()); err != nil {
-			return ptrace.NewTraces(), err
-		}
+		sID, pID, sNano, dNano := spanID, parentID, startNano, durNano
+		svcCap, opCap, statusMsgCap, traceStateCap := svc, op, statusMsg, traceState
+		scopeNameCap, scopeVersionCap := scopeName, scopeVersion
+		kindCap, statusCodeCap, flagsCap := kind, statusCode, flags
+		resAttrCap, spanAttrCap, evJSONCap, lnJSONCap := resourceAttrs, spanAttrs, eventsJSON, linksJSON
+		latestBy[spanID] = latest{startNano: sNano, render: func() {
+			// One ResourceSpans per span preserves resource/scope fidelity exactly.
+			rs := td.ResourceSpans().AppendEmpty()
+			typedInterfaceToMap(jsonToMap([]byte(resAttrCap)), rs.Resource().Attributes())
+			if svcCap != "" {
+				rs.Resource().Attributes().PutStr("service.name", svcCap)
+			}
+			ss := rs.ScopeSpans().AppendEmpty()
+			ss.Scope().SetName(scopeNameCap)
+			ss.Scope().SetVersion(scopeVersionCap)
+			span := ss.Spans().AppendEmpty()
+			span.SetTraceID(traceID)
+			span.SetSpanID(int64ToSpanID(sID))
+			if pID != 0 {
+				span.SetParentSpanID(int64ToSpanID(pID))
+			}
+			span.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, sNano)))
+			span.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Unix(0, sNano+dNano)))
+			span.SetName(opCap)
+			span.SetKind(ptrace.SpanKind(kindCap))
+			span.Status().SetCode(ptrace.StatusCode(statusCodeCap))
+			span.Status().SetMessage(statusMsgCap)
+			span.TraceState().FromRaw(traceStateCap)
+			span.SetFlags(uint32(flagsCap))
+			typedInterfaceToMap(jsonToMap([]byte(spanAttrCap)), span.Attributes())
+			_ = jsonToEvents([]byte(evJSONCap), span.Events())
+			_ = jsonToLinks([]byte(lnJSONCap), span.Links())
+		}}
+	}
+	// Materialize in ascending start-time order for stable output.
+	ids := make([]int64, 0, len(latestBy))
+	for id := range latestBy {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return latestBy[ids[i]].startNano < latestBy[ids[j]].startNano })
+	for _, id := range ids {
+		latestBy[id].render()
 	}
 	if err := spanRows.Err(); err != nil {
 		return ptrace.NewTraces(), err
@@ -375,25 +406,34 @@ func (s *Store) findTraceIDs(ctx context.Context, q tracestore.TraceQueryParams)
 	}
 
 	var sb strings.Builder
-	sb.WriteString("SELECT trace_id_hi, trace_id_lo, MIN(start_time_unix_nano) AS trace_start, MAX(start_time_unix_nano + duration_nano) AS trace_end FROM jaeger_spans WHERE tenant_id = ?")
-	args := []any{tenant}
+	sb.WriteString("SELECT s.trace_id_hi, s.trace_id_lo, MIN(s.start_time_unix_nano) AS trace_start, MAX(s.start_time_unix_nano + s.duration_nano) AS trace_end FROM jaeger_spans s")
+
+	args := []any{}
+	tagArgs, tagJoin := tagAndJoin(tenant, q.Attributes)
+	if tagJoin != "" {
+		sb.WriteString(" ")
+		sb.WriteString(tagJoin)
+		args = append(args, tagArgs...)
+	}
+	sb.WriteString(" WHERE s.tenant_id = ?")
+	args = append(args, tenant)
 	if q.ServiceName != "" {
-		sb.WriteString(" AND service_name = ?")
+		sb.WriteString(" AND s.service_name = ?")
 		args = append(args, q.ServiceName)
 	}
 	if q.OperationName != "" {
-		sb.WriteString(" AND operation_name = ?")
+		sb.WriteString(" AND s.operation_name = ?")
 		args = append(args, q.OperationName)
 	}
 	if q.DurationMin > 0 {
-		sb.WriteString(" AND duration_nano >= ?")
+		sb.WriteString(" AND s.duration_nano >= ?")
 		args = append(args, q.DurationMin.Nanoseconds())
 	}
 	if q.DurationMax > 0 {
-		sb.WriteString(" AND duration_nano <= ?")
+		sb.WriteString(" AND s.duration_nano <= ?")
 		args = append(args, q.DurationMax.Nanoseconds())
 	}
-	sb.WriteString(" GROUP BY trace_id_hi, trace_id_lo")
+	sb.WriteString(" GROUP BY s.trace_id_hi, s.trace_id_lo")
 	if !q.StartTimeMin.IsZero() || !q.StartTimeMax.IsZero() {
 		sb.WriteString(" HAVING 1=1")
 		if !q.StartTimeMin.IsZero() {
@@ -741,6 +781,213 @@ func placeholders(n int) string {
 
 func emptySeq[T any]() iter.Seq2[T, error] {
 	return func(func(T, error) bool) {}
+}
+
+// ---------- T06 tag support ----------
+
+// buildTagAllow returns a lookup set of allowlisted tag keys from config. Only
+// keys in this set are indexed in jaeger_tags; other attributes remain on the
+// authoritative jaeger_spans.span_attrs JSON and are not searchable by tag.
+func buildTagAllow(keys []string) map[string]bool {
+	if len(keys) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k = strings.TrimSpace(k); k != "" {
+			m[k] = true
+		}
+	}
+	return m
+}
+
+// mapTracesToTagRows produces jaeger_tags rows for allowlisted attributes only.
+// Both resource and span attributes are indexed (a tag is a "span-level" match
+// if it appears on the span or on its parent resource — Jaeger's semantic).
+// Typed value columns preserve the OTLP ValueType so equality on numeric/bool
+// tags does not degrade to string comparison.
+func mapTracesToTagRows(td ptrace.Traces, tenant string, allow map[string]bool) []map[string]any {
+	if len(allow) == 0 {
+		return nil
+	}
+	var out []map[string]any
+	for i := 0; i < td.ResourceSpans().Len(); i++ {
+		rs := td.ResourceSpans().At(i)
+		resAttrs := rs.Resource().Attributes()
+		for j := 0; j < rs.ScopeSpans().Len(); j++ {
+			ss := rs.ScopeSpans().At(j)
+			for k := 0; k < ss.Spans().Len(); k++ {
+				sp := ss.Spans().At(k)
+				hi, lo := traceIDToHiLo(sp.TraceID())
+				day := sp.StartTimestamp().AsTime().UTC().Format("2006-01-02")
+				common := map[string]any{
+					"span_day":    day,
+					"tenant_id":   tenant,
+					"trace_id_hi": hi,
+					"trace_id_lo": lo,
+					"span_id":     spanIDToInt64(sp.SpanID()),
+				}
+				appendTagRow := func(k string, v pcommon.Value) {
+					if !allow[k] {
+						return
+					}
+					row := map[string]any{"tag_key": k}
+					for kk, vv := range common {
+						row[kk] = vv
+					}
+					fillTypedValue(row, v)
+					out = append(out, row)
+				}
+				resAttrs.Range(func(k string, v pcommon.Value) bool {
+					appendTagRow(k, v)
+					return true
+				})
+				sp.Attributes().Range(func(k string, v pcommon.Value) bool {
+					appendTagRow(k, v)
+					return true
+				})
+			}
+		}
+	}
+	return out
+}
+
+// fillTypedValue writes the OTLP-typed value into a jaeger_tags row. Non-scalar
+// types (map/slice/bytes) fall back to their AsString() form in value_string
+// with value_type "str" so they remain searchable via string equality without
+// producing garbled numeric comparisons.
+func fillTypedValue(row map[string]any, v pcommon.Value) {
+	// Defaults so NOT NULL columns are always populated.
+	row["value_type"] = "str"
+	row["value_string"] = ""
+	row["value_int"] = int64(0)
+	row["value_double"] = float64(0)
+	row["value_bool"] = false
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		row["value_type"] = "str"
+		row["value_string"] = v.Str()
+	case pcommon.ValueTypeInt:
+		row["value_type"] = "int"
+		row["value_int"] = v.Int()
+	case pcommon.ValueTypeDouble:
+		row["value_type"] = "double"
+		row["value_double"] = v.Double()
+	case pcommon.ValueTypeBool:
+		row["value_type"] = "bool"
+		row["value_bool"] = v.Bool()
+	default:
+		row["value_type"] = "str"
+		row["value_string"] = v.AsString()
+	}
+}
+
+// tagAndJoin builds an INNER JOIN over jaeger_tags for each attribute in the
+// query, forcing multiple tags to match on the SAME span (join on span_id).
+// The returned SQL fragment is appended after `FROM jaeger_spans s`. Values are
+// bound with typed columns so numeric/bool comparisons stay type-correct.
+func tagAndJoin(tenant string, attrs pcommon.Map) ([]any, string) {
+	if attrs.Len() == 0 {
+		return nil, ""
+	}
+	var joins strings.Builder
+	var args []any
+	idx := 0
+	attrs.Range(func(key string, v pcommon.Value) bool {
+		alias := fmt.Sprintf("t%d", idx)
+		joins.WriteString(fmt.Sprintf(
+			" INNER JOIN jaeger_tags %s ON %s.tenant_id = s.tenant_id AND %s.trace_id_hi = s.trace_id_hi AND %s.trace_id_lo = s.trace_id_lo AND %s.span_id = s.span_id AND %s.tag_key = ?",
+			alias, alias, alias, alias, alias, alias))
+		args = append(args, key)
+		switch v.Type() {
+		case pcommon.ValueTypeStr:
+			joins.WriteString(fmt.Sprintf(" AND %s.value_type = 'str' AND %s.value_string = ?", alias, alias))
+			args = append(args, v.Str())
+		case pcommon.ValueTypeInt:
+			joins.WriteString(fmt.Sprintf(" AND %s.value_type = 'int' AND %s.value_int = ?", alias, alias))
+			args = append(args, v.Int())
+		case pcommon.ValueTypeDouble:
+			joins.WriteString(fmt.Sprintf(" AND %s.value_type = 'double' AND %s.value_double = ?", alias, alias))
+			args = append(args, v.Double())
+		case pcommon.ValueTypeBool:
+			joins.WriteString(fmt.Sprintf(" AND %s.value_type = 'bool' AND %s.value_bool = ?", alias, alias))
+			args = append(args, v.Bool())
+		default:
+			joins.WriteString(fmt.Sprintf(" AND %s.value_type = 'str' AND %s.value_string = ?", alias, alias))
+			args = append(args, v.AsString())
+		}
+		idx++
+		return true
+	})
+	return args, joins.String()
+}
+
+// RebuildTags reconstructs jaeger_tags rows for a tenant and time range from
+// the authoritative jaeger_spans.span_attrs / resource_attrs JSON. Only keys in
+// `allow` are indexed. Repeated calls are idempotent (PK upsert).
+func RebuildTags(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64, allow map[string]bool) error {
+	if db == nil || len(allow) == 0 {
+		return nil
+	}
+	// Read every (span_day, trace_id, span_id) touched in range along with its
+	// merged attribute JSON, then re-write typed EAV rows via a normal INSERT.
+	rows, err := db.QueryContext(ctx, `
+SELECT span_day, trace_id_hi, trace_id_lo, span_id, resource_attrs, span_attrs
+FROM jaeger_spans
+WHERE tenant_id = ? AND start_time_unix_nano >= ? AND start_time_unix_nano <= ?`,
+		tenant, startUnixNano, endUnixNano)
+	if err != nil {
+		return fmt.Errorf("rebuild tags scan: %w", err)
+	}
+	defer rows.Close()
+
+	var out []map[string]any
+	for rows.Next() {
+		var day time.Time
+		var hi, lo, sid int64
+		var resJSON, spanJSON string
+		if err := rows.Scan(&day, &hi, &lo, &sid, &resJSON, &spanJSON); err != nil {
+			return err
+		}
+		for _, src := range []string{resJSON, spanJSON} {
+			m := jsonToMap([]byte(src))
+			for k, raw := range m {
+				if !allow[k] {
+					continue
+				}
+				val := pcommon.NewValueEmpty()
+				typedToValue(raw, val)
+				row := map[string]any{
+					"span_day":    day.UTC().Format("2006-01-02"),
+					"tenant_id":   tenant,
+					"trace_id_hi": hi,
+					"trace_id_lo": lo,
+					"span_id":     sid,
+					"tag_key":     k,
+				}
+				fillTypedValue(row, val)
+				out = append(out, row)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	// Bulk INSERT via a temp-batched simple SQL path (small volumes only; large
+	// rebuilds should use Stream Load in T08). Insert one row at a time to avoid
+	// dialect quirks around multi-VALUES upsert.
+	stmt := "INSERT INTO jaeger_tags (span_day,tenant_id,trace_id_hi,trace_id_lo,span_id,tag_key,value_type,value_string,value_int,value_double,value_bool) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+	for _, r := range out {
+		if _, err := db.ExecContext(ctx, stmt,
+			r["span_day"], r["tenant_id"], r["trace_id_hi"], r["trace_id_lo"], r["span_id"], r["tag_key"],
+			r["value_type"], r["value_string"], r["value_int"], r["value_double"], r["value_bool"]); err != nil {
+			return fmt.Errorf("rebuild tags insert: %w", err)
+		}
+	}
+	return nil
 }
 
 var (

@@ -98,6 +98,31 @@ PRIMARY KEY (tenant_id, trace_id_hi, trace_id_lo, span_day)
 DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
 `
 
+// jaegerTagsDDL is the EAV tag index used by governed tag search (T06). Only
+// allowlisted keys are written here; span-level attributes remain authoritative
+// on jaeger_spans. Typed value columns preserve tag type semantics (no string
+// comparison of numeric/bool values). The primary key includes span_id so
+// multi-tag AND semantics apply at the span (not trace) level. Hash
+// distribution keeps a trace's tags collocated with its spans and index.
+const jaegerTagsDDL = `
+CREATE TABLE IF NOT EXISTS jaeger_tags (
+  span_day     DATE         NOT NULL,
+  tenant_id    VARCHAR(64)  NOT NULL,
+  trace_id_hi  BIGINT       NOT NULL,
+  trace_id_lo  BIGINT       NOT NULL,
+  span_id      BIGINT       NOT NULL,
+  tag_key      VARCHAR(256) NOT NULL,
+  value_type   VARCHAR(16)  NOT NULL,
+  value_string VARCHAR(4096) NOT NULL,
+  value_int    BIGINT       NOT NULL,
+  value_double DOUBLE       NOT NULL,
+  value_bool   BOOLEAN      NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (span_day, tenant_id, trace_id_hi, trace_id_lo, span_id, tag_key)
+PARTITION BY date_trunc('day', span_day)
+DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
+`
+
 type migration struct {
 	version int64
 	stmts   []string
@@ -105,6 +130,7 @@ type migration struct {
 
 var migrations = []migration{
 	{version: 1, stmts: []string{spansDDL, traceIndexDDL}},
+	{version: 2, stmts: []string{jaegerTagsDDL}},
 }
 
 // Migrate applies all pending schema versions idempotently. Re-running does not

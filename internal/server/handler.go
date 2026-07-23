@@ -171,5 +171,23 @@ func toTraceQueryParams(q *storagev2.TraceQueryParameters) tracestore.TraceQuery
 	if d := q.GetDurationMax(); d != nil {
 		params.DurationMax = d.AsDuration()
 	}
+	// Copy attribute filters into the pcommon.Map with types preserved so the
+	// store can perform typed equality (see tagAndJoin).
+	for _, kv := range q.GetAttributes() {
+		key := kv.GetKey()
+		if key == "" {
+			continue
+		}
+		switch v := kv.GetValue().GetValue().(type) {
+		case *storagev2.AnyValue_StringValue:
+			params.Attributes.PutStr(key, v.StringValue)
+		case *storagev2.AnyValue_IntValue:
+			params.Attributes.PutInt(key, v.IntValue)
+		case *storagev2.AnyValue_DoubleValue:
+			params.Attributes.PutDouble(key, v.DoubleValue)
+		case *storagev2.AnyValue_BoolValue:
+			params.Attributes.PutBool(key, v.BoolValue)
+		}
+	}
 	return params
 }

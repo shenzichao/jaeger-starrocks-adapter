@@ -18,12 +18,13 @@ var (
 )
 
 type Config struct {
-	Host      string `mapstructure:"host"`
-	MySQLPort int    `mapstructure:"mysql_port"`
-	HTTPPort  int    `mapstructure:"http_port"`
-	User      string `mapstructure:"user"`
-	Password  string `mapstructure:"password"`
-	Database  string `mapstructure:"database"`
+	Host         string   `mapstructure:"host"`
+	MySQLPort    int      `mapstructure:"mysql_port"`
+	HTTPPort     int      `mapstructure:"http_port"`
+	User         string   `mapstructure:"user"`
+	Password     string   `mapstructure:"password"`
+	Database     string   `mapstructure:"database"`
+	TagAllowlist []string `mapstructure:"tag_allowlist"`
 }
 
 func (c *Config) Validate(set bool) error {
