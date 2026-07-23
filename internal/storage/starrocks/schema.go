@@ -128,9 +128,27 @@ type migration struct {
 	stmts   []string
 }
 
+// jaegerServiceOpsDDL is the hour-bucketed service/operation catalog used by
+// GetServices and GetOperations (T07). The primary key deduplicates writes,
+// so a repeatedly-seen (service, operation, span_kind) collapses to one row per
+// hour bucket. Distributed by tenant so per-tenant catalog reads stay local.
+const jaegerServiceOpsDDL = `
+CREATE TABLE IF NOT EXISTS jaeger_service_ops (
+  hour_bucket    DATETIME     NOT NULL,
+  tenant_id      VARCHAR(64)  NOT NULL,
+  service_name   VARCHAR(256) NOT NULL,
+  operation_name VARCHAR(256) NOT NULL,
+  span_kind      INT          NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (hour_bucket, tenant_id, service_name, operation_name, span_kind)
+PARTITION BY date_trunc('day', hour_bucket)
+DISTRIBUTED BY HASH(tenant_id, service_name) BUCKETS 1
+`
+
 var migrations = []migration{
 	{version: 1, stmts: []string{spansDDL, traceIndexDDL}},
 	{version: 2, stmts: []string{jaegerTagsDDL}},
+	{version: 3, stmts: []string{jaegerServiceOpsDDL}},
 }
 
 // Migrate applies all pending schema versions idempotently. Re-running does not

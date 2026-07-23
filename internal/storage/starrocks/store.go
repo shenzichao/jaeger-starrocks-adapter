@@ -113,6 +113,11 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 			return fmt.Errorf("write tags: %w", err)
 		}
 	}
+	if catRows := mapTracesToCatalogRows(td, tenant); len(catRows) > 0 {
+		if err := s.streamLoad(ctx, "jaeger_service_ops", catRows); err != nil {
+			return fmt.Errorf("write catalog: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -343,10 +348,62 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant s
 
 // ---------- Not yet implemented (later tickets) ----------
 
-func (s *Store) GetServices(context.Context) ([]string, error) { return nil, nil }
+func (s *Store) GetServices(ctx context.Context) ([]string, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	tenant := tenantFromContext(ctx)
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT DISTINCT service_name FROM jaeger_service_ops WHERE tenant_id = ? ORDER BY service_name",
+		tenant)
+	if err != nil {
+		return nil, fmt.Errorf("get services: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var svc string
+		if err := rows.Scan(&svc); err != nil {
+			return nil, err
+		}
+		out = append(out, svc)
+	}
+	return out, rows.Err()
+}
 
-func (s *Store) GetOperations(context.Context, tracestore.OperationQueryParams) ([]tracestore.Operation, error) {
-	return nil, nil
+func (s *Store) GetOperations(ctx context.Context, q tracestore.OperationQueryParams) ([]tracestore.Operation, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	tenant := tenantFromContext(ctx)
+	var sb strings.Builder
+	sb.WriteString("SELECT DISTINCT operation_name, span_kind FROM jaeger_service_ops WHERE tenant_id = ?")
+	args := []any{tenant}
+	if q.ServiceName != "" {
+		sb.WriteString(" AND service_name = ?")
+		args = append(args, q.ServiceName)
+	}
+	if q.SpanKind != "" {
+		sb.WriteString(" AND span_kind = ?")
+		args = append(args, spanKindStringToInt(q.SpanKind))
+	}
+	sb.WriteString(" ORDER BY operation_name, span_kind")
+
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("get operations: %w", err)
+	}
+	defer rows.Close()
+	var out []tracestore.Operation
+	for rows.Next() {
+		var name string
+		var kind int
+		if err := rows.Scan(&name, &kind); err != nil {
+			return nil, err
+		}
+		out = append(out, tracestore.Operation{Name: name, SpanKind: spanKindIntToString(kind)})
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) FindTraces(ctx context.Context, q tracestore.TraceQueryParams) iter.Seq2[[]ptrace.Traces, error] {
@@ -995,3 +1052,95 @@ var (
 	_ tracestore.Writer = (*Store)(nil)
 	_ depstore.Reader   = (*Store)(nil)
 )
+
+// ---------- T07 service/operation catalog ----------
+
+// mapTracesToCatalogRows emits one row per (hour_bucket, tenant, service,
+// operation, span_kind) touched by the batch. The PK on jaeger_service_ops
+// dedupes repeat writes, so re-sending the same span is a no-op.
+func mapTracesToCatalogRows(td ptrace.Traces, tenant string) []map[string]any {
+	seen := map[string]struct{}{}
+	var out []map[string]any
+	for i := 0; i < td.ResourceSpans().Len(); i++ {
+		rs := td.ResourceSpans().At(i)
+		svc := serviceName(rs.Resource().Attributes())
+		if svc == "" {
+			continue
+		}
+		for j := 0; j < rs.ScopeSpans().Len(); j++ {
+			spans := rs.ScopeSpans().At(j).Spans()
+			for k := 0; k < spans.Len(); k++ {
+				sp := spans.At(k)
+				hour := sp.StartTimestamp().AsTime().UTC().Truncate(time.Hour).Format("2006-01-02 15:04:05")
+				kind := int(sp.Kind())
+				key := hour + "\x00" + tenant + "\x00" + svc + "\x00" + sp.Name() + "\x00" + fmt.Sprintf("%d", kind)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				out = append(out, map[string]any{
+					"hour_bucket":    hour,
+					"tenant_id":      tenant,
+					"service_name":   svc,
+					"operation_name": sp.Name(),
+					"span_kind":      kind,
+				})
+			}
+		}
+	}
+	return out
+}
+
+// RebuildCatalog reconstructs jaeger_service_ops rows for a tenant and time
+// range from the authoritative jaeger_spans. Idempotent (PK upsert).
+func RebuildCatalog(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `
+INSERT INTO jaeger_service_ops (hour_bucket, tenant_id, service_name, operation_name, span_kind)
+SELECT date_trunc('hour', from_unixtime(start_time_unix_nano / 1000000000)) AS hour_bucket,
+       tenant_id, service_name, operation_name, span_kind
+FROM jaeger_spans
+WHERE tenant_id = ? AND start_time_unix_nano >= ? AND start_time_unix_nano <= ?
+GROUP BY hour_bucket, tenant_id, service_name, operation_name, span_kind`,
+		tenant, startUnixNano, endUnixNano)
+	if err != nil {
+		return fmt.Errorf("rebuild catalog: %w", err)
+	}
+	return nil
+}
+
+// spanKindIntToString maps pdata.SpanKind ints to their OTLP SpanKind names
+// (matching the storagev2.Operation.span_kind field convention).
+func spanKindIntToString(kind int) string {
+	switch kind {
+	case int(ptrace.SpanKindInternal):
+		return "internal"
+	case int(ptrace.SpanKindServer):
+		return "server"
+	case int(ptrace.SpanKindClient):
+		return "client"
+	case int(ptrace.SpanKindProducer):
+		return "producer"
+	case int(ptrace.SpanKindConsumer):
+		return "consumer"
+	}
+	return ""
+}
+
+func spanKindStringToInt(s string) int {
+	switch strings.ToLower(s) {
+	case "internal":
+		return int(ptrace.SpanKindInternal)
+	case "server":
+		return int(ptrace.SpanKindServer)
+	case "client":
+		return int(ptrace.SpanKindClient)
+	case "producer":
+		return int(ptrace.SpanKindProducer)
+	case "consumer":
+		return int(ptrace.SpanKindConsumer)
+	}
+	return int(ptrace.SpanKindUnspecified)
+}
