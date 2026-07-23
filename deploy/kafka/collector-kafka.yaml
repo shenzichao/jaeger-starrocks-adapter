@@ -1,0 +1,27 @@
+# Jaeger Collector -> Kafka (otlp_proto encoding)
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  kafka:
+    brokers: ["${env:KAFKA_BROKERS}"]
+    topic: "jaeger-spans"
+    encoding: otlp_proto
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      queue_size: 10000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [kafka]

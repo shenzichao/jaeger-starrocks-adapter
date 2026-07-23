@@ -1,0 +1,31 @@
+# Jaeger Ingester: Kafka Receiver -> OTLP Exporter -> Adapter
+receivers:
+  kafka:
+    brokers: ["${env:KAFKA_BROKERS}"]
+    topic: "jaeger-spans"
+    group_id: "jaeger-ingester"
+    encoding: otlp_proto
+    message_marking:
+      after: processed
+    initial_offset: latest
+
+exporters:
+  otlp:
+    endpoint: "${env:ADAPTER_ADDR}"
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      num_consumers: 4
+      queue_size: 10000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0
+
+service:
+  pipelines:
+    traces:
+      receivers: [kafka]
+      exporters: [otlp]
