@@ -1,0 +1,36 @@
+version: "3.8"
+services:
+  starrocks:
+    image: starrocks/allin1-ubuntu:latest
+    ports: ["9030:9030", "8030:8030", "8040:8040"]
+  kafka:
+    image: confluentinc/cp-kafka:latest
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+  zookeeper:
+    image: confluentinc/cp-zookeeper:latest
+    ports: ["2181:2181"]
+  collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    volumes: ["./kafka/collector-kafka.yaml:/etc/otelcol/config.yaml"]
+    environment:
+      KAFKA_BROKERS: kafka:9092
+    depends_on: [kafka]
+  ingester:
+    image: otel/opentelemetry-collector-contrib:latest
+    volumes: ["./kafka/ingester-kafka.yaml:/etc/otelcol/config.yaml"]
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      ADAPTER_ADDR: adapter:17271
+    depends_on: [kafka, adapter]
+  adapter:
+    build: .
+    ports: ["17271:17271", "14270:14270"]
+    environment:
+      ADAPTER_STARROCKS_HOST: starrocks
+      ADAPTER_STARROCKS_MYSQL_PORT: "9030"
+      ADAPTER_STARROCKS_HTTP_PORT: "8030"
+      ADAPTER_STARROCKS_USER: root
+    depends_on: [starrocks]

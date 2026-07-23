@@ -1,0 +1,16 @@
+version: "3.8"
+services:
+  starrocks:
+    image: starrocks/allin1-ubuntu:latest
+    ports: ["9030:9030", "8030:8030", "8040:8040"]
+    # Shared-nothing (存算一体): FE+BE in one container.
+  adapter:
+    build: .
+    ports: ["17271:17271", "14270:14270"]
+    environment:
+      ADAPTER_STARROCKS_HOST: starrocks
+      ADAPTER_STARROCKS_MYSQL_PORT: "9030"
+      ADAPTER_STARROCKS_HTTP_PORT: "8030"
+      ADAPTER_STARROCKS_USER: root
+    depends_on: [starrocks]
+    # Collector sends OTLP directly to adapter:4317.
