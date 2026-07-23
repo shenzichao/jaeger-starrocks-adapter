@@ -1211,6 +1211,92 @@ WHERE tenant_id = ? AND start_time_unix_nano >= ? AND start_time_unix_nano <= ?`
 	return nil
 }
 
+// ---------- T11 TTL / lifecycle ----------
+
+// TTLResult reports per-table partition drop counts for observability.
+type TTLResult struct {
+	SpansDropped        int
+	TraceIndexDropped   int
+	TagsDropped         int
+	CatalogDropped      int
+	DependenciesDropped int
+	Errors              []string
+}
+
+// DropExpiredPartitions drops day-level partitions whose name encodes a date
+// strictly before `beforeDate` (YYYY-MM-DD) from the given table. Returns the
+// number of partitions dropped. Works in both shared-nothing and shared-data
+// (uses standard ALTER TABLE DROP PARTITION, no topology-specific operations).
+func DropExpiredPartitions(ctx context.Context, db *sql.DB, table, beforeDate string) (int, error) {
+	rows, err := db.QueryContext(ctx, "SHOW PARTITIONS FROM "+table)
+	if err != nil {
+		return 0, fmt.Errorf("show partitions %s: %w", table, err)
+	}
+	type partInfo struct{ name string }
+	var parts []partInfo
+	for rows.Next() {
+		cols, _ := rows.Columns()
+		vals := make([]sql.NullString, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		name := vals[1].String // PartitionName (second column; first is PartitionId)
+		parts = append(parts, partInfo{name: name})
+	}
+	rows.Close()
+
+	dropped := 0
+	for _, p := range parts {
+		// Expression partition names: pYYYYMMDD
+		if len(p.name) != 9 || p.name[0] != 'p' {
+			continue
+		}
+		dateStr := p.name[1:] // YYYYMMDD
+		parsed := dateStr[:4] + "-" + dateStr[4:6] + "-" + dateStr[6:8]
+		if parsed < beforeDate {
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" DROP PARTITION "+p.name); err != nil {
+				return dropped, fmt.Errorf("drop partition %s.%s: %w", table, p.name, err)
+			}
+			dropped++
+		}
+	}
+	return dropped, nil
+}
+
+// RunTTL drops expired partitions from all five tables. Spans, trace_index, and
+// tags use RetentionDays; service_ops and dependencies use DerivedRetentionDays.
+// Partial failures are collected in TTLResult.Errors (does not short-circuit).
+func RunTTL(ctx context.Context, db *sql.DB, cfg Config) TTLResult {
+	result := TTLResult{}
+	cutoff := time.Now().UTC().AddDate(0, 0, -cfg.RetentionDays).Format("2006-01-02")
+	derivedCutoff := time.Now().UTC().AddDate(0, 0, -cfg.DerivedRetentionDays).Format("2006-01-02")
+
+	tables := []struct {
+		name   string
+		before string
+		field  *int
+	}{
+		{"jaeger_spans", cutoff, &result.SpansDropped},
+		{"jaeger_trace_index", cutoff, &result.TraceIndexDropped},
+		{"jaeger_tags", cutoff, &result.TagsDropped},
+		{"jaeger_service_ops", derivedCutoff, &result.CatalogDropped},
+		{"jaeger_dependencies_hourly", derivedCutoff, &result.DependenciesDropped},
+	}
+	for _, t := range tables {
+		n, err := DropExpiredPartitions(ctx, db, t.name, t.before)
+		*t.field = n
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", t.name, err))
+		}
+	}
+	return result
+}
+
 var (
 	_ tracestore.Reader = (*Store)(nil)
 	_ tracestore.Writer = (*Store)(nil)

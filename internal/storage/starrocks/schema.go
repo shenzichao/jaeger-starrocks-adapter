@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS jaeger_trace_index (
   service_names        JSON     NOT NULL
 ) ENGINE = OLAP
 PRIMARY KEY (tenant_id, trace_id_hi, trace_id_lo, span_day)
+PARTITION BY date_trunc('day', span_day)
 DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
 `
 
@@ -166,6 +167,7 @@ var migrations = []migration{
 	{version: 2, stmts: []string{jaegerTagsDDL}},
 	{version: 3, stmts: []string{jaegerServiceOpsDDL}},
 	{version: 4, stmts: []string{jaegerDepsDDL}},
+	{version: 5, stmts: []string{"DROP TABLE IF EXISTS jaeger_trace_index", traceIndexDDL}},
 }
 
 // Migrate applies all pending schema versions idempotently. Re-running does not

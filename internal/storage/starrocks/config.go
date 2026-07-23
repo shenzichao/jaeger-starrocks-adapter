@@ -35,6 +35,9 @@ type Config struct {
 	WriteRequestTimeoutMS int `mapstructure:"write_request_timeout_ms"`
 	WriteMaxAttempts      int `mapstructure:"write_max_attempts"`
 	WriteBackoffBaseMS    int `mapstructure:"write_backoff_base_ms"`
+	// T11 retention (days). 0 = default.
+	RetentionDays        int `mapstructure:"retention_days"`
+	DerivedRetentionDays int `mapstructure:"derived_retention_days"`
 }
 
 func (c *Config) Validate(set bool) error {
@@ -93,6 +96,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.WriteBackoffBaseMS <= 0 {
 		c.WriteBackoffBaseMS = 100
+	}
+	// T11 retention defaults.
+	if c.RetentionDays <= 0 {
+		c.RetentionDays = 7
+	}
+	if c.DerivedRetentionDays <= 0 {
+		c.DerivedRetentionDays = 7
 	}
 }
 
