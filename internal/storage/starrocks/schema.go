@@ -219,14 +219,14 @@ func NewDB(ctx context.Context, cfg Config) (*sql.DB, error) {
 
 func adminDSN(cfg Config) string {
 	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/?timeout=3s&readTimeout=10s&parseTime=true&interpolateParams=true",
+		"%s:%s@tcp(%s:%d)/?timeout=10s&readTimeout=60s&writeTimeout=30s&parseTime=true&interpolateParams=true",
 		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort,
 	)
 }
 
 func dbDSN(cfg Config, dbName string) string {
 	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/%s?timeout=3s&readTimeout=30s&parseTime=true&interpolateParams=true",
+		"%s:%s@tcp(%s:%d)/%s?timeout=10s&readTimeout=60s&writeTimeout=30s&parseTime=true&interpolateParams=true",
 		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort, dbName,
 	)
 }

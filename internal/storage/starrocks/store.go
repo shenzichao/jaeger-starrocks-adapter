@@ -35,6 +35,32 @@ type Store struct {
 	httpClient *http.Client
 	rejected   uint64 // count of spans rejected for invalid IDs (full metrics export is T08)
 	tagAllow   map[string]bool
+	// T08 stream-load counters (accessed atomically).
+	slAttempts  uint64
+	slRetries   uint64
+	slFailed    uint64
+	slPermanent uint64
+	// T08 concurrency semaphore (nil in stub mode).
+	writeSem chan struct{}
+}
+
+// StreamLoadStats is a T08 observability snapshot: total attempts, retries,
+// permanent failures, and terminal failures (after all retry attempts).
+type StreamLoadStats struct {
+	Attempts  uint64
+	Retries   uint64
+	Failed    uint64
+	Permanent uint64
+}
+
+// StreamLoadStats returns a snapshot of the counters (T08).
+func (s *Store) StreamLoadStats() StreamLoadStats {
+	return StreamLoadStats{
+		Attempts:  atomic.LoadUint64(&s.slAttempts),
+		Retries:   atomic.LoadUint64(&s.slRetries),
+		Failed:    atomic.LoadUint64(&s.slFailed),
+		Permanent: atomic.LoadUint64(&s.slPermanent),
+	}
 }
 
 // NewStubStore returns a non-persisting store.
@@ -57,13 +83,22 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	timeout := time.Duration(cfg.WriteRequestTimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	sem := make(chan struct{}, cfg.WriteMaxConcurrency)
+	if cap(sem) == 0 {
+		sem = make(chan struct{}, 4)
+	}
 	return &Store{
 		config:   cfg,
 		database: dbName,
 		db:       db,
 		tagAllow: buildTagAllow(cfg.TagAllowlist),
+		writeSem: sem,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: timeout,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				req.SetBasicAuth(cfg.User, cfg.Password)
 				req.Header.Set("format", "json")
@@ -94,6 +129,16 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 	if err := validateTraces(td); err != nil {
 		atomic.AddUint64(&s.rejected, 1)
 		return err
+	}
+	// Bounded concurrency: block (backpressure) rather than silently drop when
+	// too many writes are in flight. Respect ctx cancellation.
+	if s.writeSem != nil {
+		select {
+		case s.writeSem <- struct{}{}:
+			defer func() { <-s.writeSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	tenant := tenantFromContext(ctx)
 	spanRows, indexRows := mapTracesToRows(td, tenant)
@@ -144,6 +189,50 @@ func (s *Store) streamLoad(ctx context.Context, table string, rows []map[string]
 	if err != nil {
 		return fmt.Errorf("marshal rows: %w", err)
 	}
+	atomic.AddUint64(&s.slAttempts, 1)
+
+	attempts := s.config.WriteMaxAttempts
+	if attempts <= 0 {
+		attempts = 1
+	}
+	backoff := time.Duration(s.config.WriteBackoffBaseMS) * time.Millisecond
+	if backoff <= 0 {
+		backoff = 100 * time.Millisecond
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		lastErr = s.streamLoadOnce(ctx, table, body)
+		if lastErr == nil {
+			return nil
+		}
+		if !isTransientStreamLoadError(lastErr) {
+			atomic.AddUint64(&s.slPermanent, 1)
+			return lastErr
+		}
+		if attempt == attempts {
+			break
+		}
+		atomic.AddUint64(&s.slRetries, 1)
+		// Exponential backoff with a cap; respect ctx cancellation.
+		wait := backoff * (1 << (attempt - 1))
+		if wait > 5*time.Second {
+			wait = 5 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	atomic.AddUint64(&s.slFailed, 1)
+	return lastErr
+}
+
+// streamLoadOnce performs one Stream Load HTTP PUT with 307-redirect handling
+// and returns success or a classified error. streamLoadError.transient marks
+// retryable failures; other errors are permanent.
+func (s *Store) streamLoadOnce(ctx context.Context, table string, body []byte) error {
 	url := fmt.Sprintf("http://%s:%d/api/%s/%s/_stream_load",
 		s.config.Host, s.config.HTTPPort, s.database, table)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
@@ -154,23 +243,69 @@ func (s *Store) streamLoad(ctx context.Context, table string, rows []map[string]
 	req.Header.Set("strip_outer_array", "true")
 	req.Header.Set("Expect", "100-continue")
 	req.SetBasicAuth(s.config.User, s.config.Password)
+	// Ensure the body can be replayed on 307 (net/http does this automatically
+	// only for GetBody-capable readers).
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("stream load %s: %w", table, err)
+		// Network errors (timeouts, DNS, refused, EOF mid-response) are all
+		// transient — recover after retry once the downstream comes back.
+		return &streamLoadError{transient: true, err: fmt.Errorf("stream load %s: %w", table, err)}
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: auth %d: %s", table, resp.StatusCode, string(respBody))}
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: bad request: %s", table, string(respBody))}
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests {
+		return &streamLoadError{transient: true, err: fmt.Errorf("stream load %s: status %d: %s", table, resp.StatusCode, string(respBody))}
+	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("stream load %s: status %d: %s", table, resp.StatusCode, string(respBody))
+		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: status %d: %s", table, resp.StatusCode, string(respBody))}
 	}
 	var slr streamLoadResponse
 	if err := json.Unmarshal(respBody, &slr); err == nil {
-		if slr.Status != "Success" && slr.Status != "Publish Timeout" {
-			return fmt.Errorf("stream load %s: status=%s msg=%s", table, slr.Status, slr.Message)
+		switch slr.Status {
+		case "Success", "Publish Timeout":
+			return nil
+		case "Label Already Exists":
+			// Deterministic PK upsert makes this a no-op; count as success.
+			return nil
 		}
+		return classifyStreamLoadStatus(table, slr)
 	}
 	return nil
+}
+
+func classifyStreamLoadStatus(table string, slr streamLoadResponse) error {
+	msg := strings.ToLower(slr.Message)
+	transient := false
+	if strings.Contains(msg, "timeout") || strings.Contains(msg, "backend") || strings.Contains(msg, "too many") || strings.Contains(msg, "busy") {
+		transient = true
+	}
+	return &streamLoadError{transient: transient, err: fmt.Errorf("stream load %s: status=%s msg=%s", table, slr.Status, slr.Message)}
+}
+
+type streamLoadError struct {
+	transient bool
+	err       error
+}
+
+func (e *streamLoadError) Error() string { return e.err.Error() }
+func (e *streamLoadError) Unwrap() error { return e.err }
+
+func isTransientStreamLoadError(err error) bool {
+	var sle *streamLoadError
+	if errors.As(err, &sle) {
+		return sle.transient
+	}
+	return false
 }
 
 type streamLoadResponse struct {

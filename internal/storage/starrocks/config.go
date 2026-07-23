@@ -25,6 +25,16 @@ type Config struct {
 	Password     string   `mapstructure:"password"`
 	Database     string   `mapstructure:"database"`
 	TagAllowlist []string `mapstructure:"tag_allowlist"`
+
+	// T08 batched Stream Load knobs. All optional; safe defaults are applied in
+	// Validate. 0 or negative means "use default".
+	WriteBatchMaxSpans    int `mapstructure:"write_batch_max_spans"`
+	WriteBatchMaxBytes    int `mapstructure:"write_batch_max_bytes"`
+	WriteFlushIntervalMS  int `mapstructure:"write_flush_interval_ms"`
+	WriteMaxConcurrency   int `mapstructure:"write_max_concurrency"`
+	WriteRequestTimeoutMS int `mapstructure:"write_request_timeout_ms"`
+	WriteMaxAttempts      int `mapstructure:"write_max_attempts"`
+	WriteBackoffBaseMS    int `mapstructure:"write_backoff_base_ms"`
 }
 
 func (c *Config) Validate(set bool) error {
@@ -61,6 +71,28 @@ func (c *Config) applyDefaults() {
 	}
 	if c.User == "" {
 		c.User = DefaultUser
+	}
+	// T08 defaults.
+	if c.WriteBatchMaxSpans <= 0 {
+		c.WriteBatchMaxSpans = 1000
+	}
+	if c.WriteBatchMaxBytes <= 0 {
+		c.WriteBatchMaxBytes = 8 * 1024 * 1024
+	}
+	if c.WriteFlushIntervalMS <= 0 {
+		c.WriteFlushIntervalMS = 1000
+	}
+	if c.WriteMaxConcurrency <= 0 {
+		c.WriteMaxConcurrency = 4
+	}
+	if c.WriteRequestTimeoutMS <= 0 {
+		c.WriteRequestTimeoutMS = 30000
+	}
+	if c.WriteMaxAttempts <= 0 {
+		c.WriteMaxAttempts = 4
+	}
+	if c.WriteBackoffBaseMS <= 0 {
+		c.WriteBackoffBaseMS = 100
 	}
 }
 
