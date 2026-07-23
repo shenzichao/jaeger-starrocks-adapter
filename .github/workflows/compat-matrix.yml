@@ -1,0 +1,47 @@
+name: Compatibility Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  contract-test:
+    strategy:
+      matrix:
+        # Shared-nothing = allin1 (FE+BE). Shared-data requires a separate
+        # cluster with object storage; add it as a second entry when available.
+        starrocks-mode: [shared-nothing]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Install buf
+        run: go install github.com/bufbuild/buf/cmd/buf@latest
+      - name: Install protoc plugins
+        run: |
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+      - name: Generate proto stubs
+        run: PATH="$(go env GOPATH)/bin:$PATH" buf generate
+      - name: Build
+        run: go build ./...
+      - name: Vet + Lint
+        run: |
+          go vet ./...
+          PATH="$(go env GOPATH)/bin:$PATH" buf lint
+      - name: Unit tests (no StarRocks)
+        run: go test ./internal/...
+      - name: DDL compatibility assertions
+        run: go test ./internal/storage/starrocks -run 'TestDDL'
+      # Live contract tests require a running StarRocks. In CI, start one via
+      # Docker and set STARROCKS_HOST. The env-gated tests skip if unset.
+      - name: Contract tests (skip if no StarRocks)
+        run: go test ./test/contract/...
+        env:
+          STARROCKS_HOST: ${{ secrets.STARROCKS_HOST }}
+          STARROCKS_MYSQL_PORT: ${{ secrets.STARROCKS_MYSQL_PORT }}
+          STARROCKS_HTTP_PORT: ${{ secrets.STARROCKS_HTTP_PORT }}
