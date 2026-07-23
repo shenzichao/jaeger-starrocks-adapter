@@ -660,8 +660,37 @@ func (s *Store) findTraceIDs(ctx context.Context, q tracestore.TraceQueryParams)
 	return out, rows.Err()
 }
 
-func (s *Store) GetDependencies(context.Context, depstore.QueryParameters) ([]*storagev2.Dependency, error) {
-	return nil, nil
+func (s *Store) GetDependencies(ctx context.Context, q depstore.QueryParameters) ([]*storagev2.Dependency, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	tenant := tenantFromContext(ctx)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT parent_service, child_service, SUM(call_count) AS total
+		 FROM jaeger_dependencies_hourly
+		 WHERE tenant_id = ? AND hour_bucket >= ? AND hour_bucket <= ?
+		 GROUP BY parent_service, child_service
+		 ORDER BY parent_service, child_service`,
+		tenant, q.StartTime, q.EndTime)
+	if err != nil {
+		return nil, fmt.Errorf("get dependencies: %w", err)
+	}
+	defer rows.Close()
+	var out []*storagev2.Dependency
+	for rows.Next() {
+		var parent, child string
+		var count uint64
+		if err := rows.Scan(&parent, &child, &count); err != nil {
+			return nil, err
+		}
+		out = append(out, &storagev2.Dependency{
+			Parent:    parent,
+			Child:     child,
+			CallCount: count,
+			Source:    "jaeger",
+		})
+	}
+	return out, rows.Err()
 }
 
 // ---------- mapping ----------
@@ -1278,4 +1307,41 @@ func spanKindStringToInt(s string) int {
 		return int(ptrace.SpanKindConsumer)
 	}
 	return int(ptrace.SpanKindUnspecified)
+}
+
+// ---------- T10 dependency aggregation ----------
+
+// AggregateDependencies reconstructs jaeger_dependencies_hourly for a tenant
+// and time range by self-joining jaeger_spans on parent_span_id -> span_id
+// to derive cross-service edges. Only spans whose parent is in a DIFFERENT
+// service produce a dependency edge (Jaeger semantic). Idempotent: PK upsert.
+func AggregateDependencies(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
+	if db == nil {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `
+INSERT INTO jaeger_dependencies_hourly (hour_bucket, tenant_id, parent_service, child_service, call_count)
+SELECT
+  date_trunc('hour', from_unixtime(c.start_time_unix_nano / 1000000000)) AS hour_bucket,
+  c.tenant_id,
+  p.service_name AS parent_service,
+  c.service_name AS child_service,
+  COUNT(*) AS call_count
+FROM jaeger_spans c
+INNER JOIN jaeger_spans p
+  ON c.tenant_id = p.tenant_id
+  AND c.trace_id_hi = p.trace_id_hi
+  AND c.trace_id_lo = p.trace_id_lo
+  AND c.parent_span_id = p.span_id
+WHERE c.tenant_id = ?
+  AND c.start_time_unix_nano >= ?
+  AND c.start_time_unix_nano <= ?
+  AND c.parent_span_id != 0
+  AND p.service_name != c.service_name
+GROUP BY hour_bucket, c.tenant_id, p.service_name, c.service_name`,
+		tenant, startUnixNano, endUnixNano)
+	if err != nil {
+		return fmt.Errorf("aggregate dependencies: %w", err)
+	}
+	return nil
 }

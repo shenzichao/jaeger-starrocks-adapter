@@ -123,6 +123,22 @@ PARTITION BY date_trunc('day', span_day)
 DISTRIBUTED BY HASH(tenant_id, trace_id_hi, trace_id_lo) BUCKETS 1
 `
 
+// jaegerDepsDDL is the hourly dependency summary used by GetDependencies
+// (T10). The aggregation job self-joins jaeger_spans on parent/child span
+// relationships to derive cross-service edges. PK deduplicates re-runs.
+const jaegerDepsDDL = `
+CREATE TABLE IF NOT EXISTS jaeger_dependencies_hourly (
+  hour_bucket    DATETIME     NOT NULL,
+  tenant_id      VARCHAR(64)  NOT NULL,
+  parent_service VARCHAR(256) NOT NULL,
+  child_service  VARCHAR(256) NOT NULL,
+  call_count     BIGINT       NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (hour_bucket, tenant_id, parent_service, child_service)
+PARTITION BY date_trunc('day', hour_bucket)
+DISTRIBUTED BY HASH(tenant_id, parent_service) BUCKETS 1
+`
+
 type migration struct {
 	version int64
 	stmts   []string
@@ -149,6 +165,7 @@ var migrations = []migration{
 	{version: 1, stmts: []string{spansDDL, traceIndexDDL}},
 	{version: 2, stmts: []string{jaegerTagsDDL}},
 	{version: 3, stmts: []string{jaegerServiceOpsDDL}},
+	{version: 4, stmts: []string{jaegerDepsDDL}},
 }
 
 // Migrate applies all pending schema versions idempotently. Re-running does not
