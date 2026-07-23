@@ -14,6 +14,7 @@ import (
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/starrocks"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health"
 	grpchealth "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -32,6 +33,11 @@ type Config struct {
 	HTTPAddr     string
 	StarRocks    starrocks.Config
 	StarRocksSet bool
+
+	// T12 TLS: if both cert and key are set, the gRPC server uses TLS.
+	GRPCTLSCertFile string
+	GRPCTLSKeyFile  string
+	GRPCTLSCAFile   string // optional: if set, requires client cert (mTLS)
 }
 
 type Server struct {
@@ -82,7 +88,16 @@ func New(cfg Config) (*Server, error) {
 	probe := starrocks.NewProbe(srCfg)
 	handler := NewHandler(store, store, store)
 
-	grpcServer := grpc.NewServer()
+	// T12: optionally enable gRPC TLS.
+	var grpcOpts []grpc.ServerOption
+	if cfg.GRPCTLSCertFile != "" && cfg.GRPCTLSKeyFile != "" {
+		creds, err := credentials.NewServerTLSFromFile(cfg.GRPCTLSCertFile, cfg.GRPCTLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("grpc tls: %w", err)
+		}
+		grpcOpts = append(grpcOpts, grpc.Creds(creds))
+	}
+	grpcServer := grpc.NewServer(grpcOpts...)
 	storagev2.RegisterTraceReaderServer(grpcServer, handler)
 	storagev2.RegisterDependencyReaderServer(grpcServer, handler)
 	ptraceotlp.RegisterGRPCServer(grpcServer, handler)

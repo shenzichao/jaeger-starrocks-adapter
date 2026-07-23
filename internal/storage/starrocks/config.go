@@ -38,6 +38,8 @@ type Config struct {
 	// T11 retention (days). 0 = default.
 	RetentionDays        int `mapstructure:"retention_days"`
 	DerivedRetentionDays int `mapstructure:"derived_retention_days"`
+	// T12 TLS: if enabled, Stream Load uses https:// and MySQL uses tls=true.
+	StarRocksTLSEnabled bool `mapstructure:"starrocks_tls_enabled"`
 }
 
 func (c *Config) Validate(set bool) error {
