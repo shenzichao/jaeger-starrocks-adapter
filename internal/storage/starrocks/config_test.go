@@ -56,6 +56,26 @@ func TestStarRocksConfigValidate(t *testing.T) {
 			},
 			wantErr: starrocks.ErrConfigInvalid,
 		},
+		{
+			name: "rejects unsafe database identifier",
+			set:  true,
+			config: starrocks.Config{
+				Host:     "fe.internal",
+				Database: "jaeger`; DROP DATABASE jaeger",
+			},
+			wantErr: starrocks.ErrConfigInvalid,
+		},
+		{
+			name: "rejects CA without TLS",
+			set:  true,
+			config: starrocks.Config{
+				Host:                   "fe.internal",
+				StarRocksTLSCAFile:     "/certs/ca.pem",
+				StarRocksTLSEnabled:    false,
+				StreamLoadMaxRedirects: 5,
+			},
+			wantErr: starrocks.ErrConfigInvalid,
+		},
 	}
 
 	for _, tt := range tests {

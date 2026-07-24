@@ -9,6 +9,11 @@ receivers:
       after: processed
     initial_offset: latest
 
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/storage
+    create_directory: true
+
 exporters:
   otlp:
     endpoint: "${env:ADAPTER_ADDR}"
@@ -18,6 +23,7 @@ exporters:
       enabled: true
       num_consumers: 4
       queue_size: 10000
+      storage: file_storage
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -25,6 +31,7 @@ exporters:
       max_elapsed_time: 0
 
 service:
+  extensions: [file_storage]
   pipelines:
     traces:
       receivers: [kafka]

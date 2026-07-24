@@ -5,6 +5,11 @@ receivers:
       grpc:
         endpoint: 0.0.0.0:4317
 
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/storage
+    create_directory: true
+
 exporters:
   kafka:
     brokers: ["${env:KAFKA_BROKERS}"]
@@ -14,6 +19,7 @@ exporters:
       enabled: true
       num_consumers: 10
       queue_size: 10000
+      storage: file_storage
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -21,6 +27,7 @@ exporters:
       max_elapsed_time: 300s
 
 service:
+  extensions: [file_storage]
   pipelines:
     traces:
       receivers: [otlp]

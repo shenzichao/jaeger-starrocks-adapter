@@ -1,5 +1,6 @@
 # Generated build artifacts
 /bin/
+target/
 
 # Local configuration and secrets
 config.local.yaml

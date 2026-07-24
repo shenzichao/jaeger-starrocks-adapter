@@ -1,0 +1,37 @@
+services:
+  adapter:
+    build: ..
+    network_mode: "container:jaeger-sr-starrocks"
+    environment:
+      ADAPTER_STARROCKS_HOST: 127.0.0.1
+      ADAPTER_STARROCKS_MYSQL_PORT: "9030"
+      ADAPTER_STARROCKS_HTTP_PORT: "8030"
+      ADAPTER_STARROCKS_USER: root
+      ADAPTER_STARROCKS_STREAM_LOAD_REDIRECT_HOSTS: 127.0.0.1
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.153.0
+    user: "0"
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - "./collector.yaml:/etc/otelcol/config.yaml:ro"
+      - "collector-storage:/var/lib/otelcol/storage"
+    ports: ["4317:4317", "4318:4318"]
+    depends_on: [adapter]
+    networks: [smoke]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    command: ["--config=/etc/jaeger/config.yaml"]
+    volumes: ["./jaeger-query.yaml:/etc/jaeger/config.yaml:ro"]
+    ports: ["16686:16686"]
+    depends_on: [adapter]
+    networks: [smoke]
+
+networks:
+  smoke:
+    external: true
+    name: jaeger-smoke-net
+
+volumes:
+  collector-storage:

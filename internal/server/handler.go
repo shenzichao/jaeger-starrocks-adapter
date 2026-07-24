@@ -18,9 +18,8 @@ import (
 
 // Handler implements the three gRPC services exposed by the adapter on a single
 // grpc.Server: the OTLP TraceService (writes), the Jaeger TraceReader (reads),
-// and the Jaeger DependencyReader (dependency reads). It delegates to the
-// storage seam so later tickets can swap the stub store for a real StarRocks
-// implementation without touching the wire layer.
+// and the Jaeger DependencyReader (dependency reads). It delegates through the
+// storage seam so downstream reconnection does not affect the wire layer.
 type Handler struct {
 	storagev2.UnimplementedTraceReaderServer
 	storagev2.UnimplementedDependencyReaderServer
@@ -42,10 +41,7 @@ func NewHandler(traceReader tracestore.Reader, traceWriter tracestore.Writer, de
 // Export is the OTLP TraceService write surface.
 func (h *Handler) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
 	if err := h.traceWriter.WriteTraces(ctx, req.Traces()); err != nil {
-		if errors.Is(err, tracestore.ErrInvalidSpan) {
-			return ptraceotlp.NewExportResponse(), status.Error(codes.InvalidArgument, err.Error())
-		}
-		return ptraceotlp.NewExportResponse(), status.Error(codes.Internal, err.Error())
+		return ptraceotlp.NewExportResponse(), status.Error(codeForError(err), err.Error())
 	}
 	return ptraceotlp.NewExportResponse(), nil
 }
@@ -53,7 +49,7 @@ func (h *Handler) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptr
 func (h *Handler) GetServices(ctx context.Context, _ *storagev2.GetServicesRequest) (*storagev2.GetServicesResponse, error) {
 	services, err := h.traceReader.GetServices(ctx)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(codeForError(err), err.Error())
 	}
 	return &storagev2.GetServicesResponse{Services: services}, nil
 }
@@ -64,7 +60,7 @@ func (h *Handler) GetOperations(ctx context.Context, req *storagev2.GetOperation
 		SpanKind:    req.GetSpanKind(),
 	})
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(codeForError(err), err.Error())
 	}
 	out := make([]*storagev2.Operation, 0, len(ops))
 	for _, op := range ops {
@@ -77,7 +73,7 @@ func (h *Handler) FindTraceIDs(ctx context.Context, req *storagev2.FindTraceIDsR
 	var ids []*storagev2.FoundTraceID
 	for batch, err := range h.traceReader.FindTraceIDs(ctx, toTraceQueryParams(req.GetQuery())) {
 		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+			return nil, status.Error(codeForError(err), err.Error())
 		}
 		for _, found := range batch {
 			ids = append(ids, &storagev2.FoundTraceID{
@@ -98,7 +94,7 @@ func (h *Handler) GetTraces(req *storagev2.GetTracesRequest, srv grpc.ServerStre
 	}
 	for batch, err := range h.traceReader.GetTraces(ctx, params...) {
 		if err != nil {
-			return status.Error(codes.Internal, err.Error())
+			return status.Error(codeForError(err), err.Error())
 		}
 		for _, td := range batch {
 			chunk, err := ptraceToTracesData(td)
@@ -117,7 +113,7 @@ func (h *Handler) FindTraces(req *storagev2.FindTracesRequest, srv grpc.ServerSt
 	ctx := srv.Context()
 	for batch, err := range h.traceReader.FindTraces(ctx, toTraceQueryParams(req.GetQuery())) {
 		if err != nil {
-			return status.Error(codes.Internal, err.Error())
+			return status.Error(codeForError(err), err.Error())
 		}
 		for _, td := range batch {
 			chunk, err := ptraceToTracesData(td)
@@ -147,9 +143,28 @@ func (h *Handler) GetDependencies(ctx context.Context, req *storagev2.GetDepende
 	}
 	deps, err := h.depReader.GetDependencies(ctx, params)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, status.Error(codeForError(err), err.Error())
 	}
 	return &storagev2.GetDependenciesResponse{Dependencies: deps}, nil
+}
+
+func codeForError(err error) codes.Code {
+	switch {
+	case errors.Is(err, tracestore.ErrInvalidSpan):
+		return codes.InvalidArgument
+	case errors.Is(err, tracestore.ErrRejected):
+		return codes.InvalidArgument
+	case errors.Is(err, tracestore.ErrPermissionDenied):
+		return codes.PermissionDenied
+	case errors.Is(err, tracestore.ErrUnavailable):
+		return codes.Unavailable
+	case errors.Is(err, context.Canceled):
+		return codes.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return codes.DeadlineExceeded
+	default:
+		return codes.Internal
+	}
 }
 
 func toTraceQueryParams(q *storagev2.TraceQueryParameters) tracestore.TraceQueryParams {

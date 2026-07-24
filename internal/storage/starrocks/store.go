@@ -12,7 +12,9 @@ import (
 	"iter"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,13 +23,11 @@ import (
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/api/tracestore"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	"google.golang.org/grpc/metadata"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 )
 
 // Store is the StarRocks-backed implementation of the tracestore and depstore
-// seams. In stub mode (db == nil) writes are no-ops and reads return empty;
-// this is used when StarRocks is not configured or not reachable so the process
-// still serves while downstream readiness reports not-ready.
+// seams. A Store without a database never acknowledges writes.
 type Store struct {
 	config     Config
 	database   string
@@ -40,8 +40,20 @@ type Store struct {
 	slRetries   uint64
 	slFailed    uint64
 	slPermanent uint64
-	// T08 concurrency semaphore (nil in stub mode).
-	writeSem chan struct{}
+
+	writeQueue chan writeRequest
+	writeStop  chan struct{}
+	writeDone  sync.WaitGroup
+	closeOnce  sync.Once
+}
+
+type writeRequest struct {
+	ctx       context.Context
+	tenant    string
+	traces    ptrace.Traces
+	spanCount int
+	byteCount int
+	result    chan error
 }
 
 // StreamLoadStats is a T08 observability snapshot: total attempts, retries,
@@ -63,14 +75,10 @@ func (s *Store) StreamLoadStats() StreamLoadStats {
 	}
 }
 
-// NewStubStore returns a non-persisting store.
-func NewStubStore() *Store {
-	return &Store{}
-}
-
 // NewStore opens a connection to StarRocks, runs migrations, and returns a
 // persisting store. It returns an error if StarRocks is unreachable.
 func NewStore(ctx context.Context, cfg Config) (*Store, error) {
+	cfg.applyDefaults()
 	dbName := cfg.Database
 	if dbName == "" {
 		dbName = defaultDatabase
@@ -79,27 +87,58 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := Migrate(ctx, db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+	if !cfg.SkipMigrate {
+		if err := Migrate(ctx, db); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
 	}
 	timeout := time.Duration(cfg.WriteRequestTimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	sem := make(chan struct{}, cfg.WriteMaxConcurrency)
-	if cap(sem) == 0 {
-		sem = make(chan struct{}, 4)
+	workerCount := cfg.WriteMaxConcurrency
+	if workerCount <= 0 {
+		workerCount = 4
 	}
-	return &Store{
-		config:   cfg,
-		database: dbName,
-		db:       db,
-		tagAllow: buildTagAllow(cfg.TagAllowlist),
-		writeSem: sem,
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if cfg.StarRocksTLSEnabled {
+		tlsConfig, err := starRocksTLSConfig(cfg)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		transport.TLSClientConfig = tlsConfig
+	}
+	allowedRedirectHosts := redirectHostSet(cfg)
+	maxRedirects := cfg.StreamLoadMaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = 5
+	}
+	store := &Store{
+		config:     cfg,
+		database:   dbName,
+		db:         db,
+		tagAllow:   buildTagAllow(cfg.TagAllowlist),
+		writeQueue: make(chan writeRequest, workerCount*64),
+		writeStop:  make(chan struct{}),
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) > maxRedirects {
+					return fmt.Errorf("stream load redirect limit exceeded: %d", maxRedirects)
+				}
+				if !redirectTargetAllowed(req.URL.Hostname(), allowedRedirectHosts) {
+					return fmt.Errorf("stream load redirect target %q is not allowlisted", req.URL.Hostname())
+				}
+				expectedScheme := "http"
+				if cfg.StarRocksTLSEnabled {
+					expectedScheme = "https"
+				}
+				if req.URL.Scheme != expectedScheme {
+					return fmt.Errorf("stream load redirect changed scheme to %q", req.URL.Scheme)
+				}
 				req.SetBasicAuth(cfg.User, cfg.Password)
 				req.Header.Set("format", "json")
 				req.Header.Set("strip_outer_array", "true")
@@ -107,13 +146,24 @@ func NewStore(ctx context.Context, cfg Config) (*Store, error) {
 				return nil
 			},
 		},
-	}, nil
+	}
+	for range workerCount {
+		store.writeDone.Add(1)
+		go store.runWriteWorker()
+	}
+	return store, nil
 }
 
 func (s *Store) Close() {
-	if s.db != nil {
-		_ = s.db.Close()
-	}
+	s.closeOnce.Do(func() {
+		if s.writeStop != nil {
+			close(s.writeStop)
+			s.writeDone.Wait()
+		}
+		if s.db != nil {
+			_ = s.db.Close()
+		}
+	})
 }
 
 // RejectedSpans reports how many spans were rejected for invalid IDs. Full
@@ -124,23 +174,45 @@ func (s *Store) RejectedSpans() uint64 { return atomic.LoadUint64(&s.rejected) }
 
 func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 	if s.db == nil {
-		return nil
+		return tracestore.ErrUnavailable
 	}
 	if err := validateTraces(td); err != nil {
 		atomic.AddUint64(&s.rejected, 1)
 		return err
 	}
-	// Bounded concurrency: block (backpressure) rather than silently drop when
-	// too many writes are in flight. Respect ctx cancellation.
-	if s.writeSem != nil {
-		select {
-		case s.writeSem <- struct{}{}:
-			defer func() { <-s.writeSem }()
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if td.SpanCount() == 0 {
+		return nil
 	}
-	tenant := tenantFromContext(ctx)
+	encoded, err := ptraceotlp.NewExportRequestFromTraces(td).MarshalProto()
+	if err != nil {
+		return fmt.Errorf("measure OTLP batch: %w", err)
+	}
+	req := writeRequest{
+		ctx:       ctx,
+		tenant:    tenantFromContext(ctx),
+		traces:    td,
+		spanCount: td.SpanCount(),
+		byteCount: len(encoded),
+		result:    make(chan error, 1),
+	}
+	select {
+	case s.writeQueue <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.writeStop:
+		return tracestore.ErrUnavailable
+	}
+	select {
+	case err := <-req.result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.writeStop:
+		return tracestore.ErrUnavailable
+	}
+}
+
+func (s *Store) writeTracesNow(ctx context.Context, td ptrace.Traces, tenant string) error {
 	spanRows, indexRows := mapTracesToRows(td, tenant)
 	if len(spanRows) == 0 {
 		return nil
@@ -149,7 +221,7 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 		return fmt.Errorf("write spans: %w", err)
 	}
 	if len(indexRows) > 0 {
-		if err := s.streamLoad(ctx, "jaeger_trace_index", indexRows); err != nil {
+		if err := s.upsertTraceIndex(ctx, indexRows); err != nil {
 			return fmt.Errorf("write trace index: %w", err)
 		}
 	}
@@ -164,6 +236,170 @@ func (s *Store) WriteTraces(ctx context.Context, td ptrace.Traces) error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) runWriteWorker() {
+	defer s.writeDone.Done()
+	maxSpans := s.config.WriteBatchMaxSpans
+	if maxSpans <= 0 {
+		maxSpans = 1000
+	}
+	maxBytes := s.config.WriteBatchMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = 8 * 1024 * 1024
+	}
+	flushEvery := time.Duration(s.config.WriteFlushIntervalMS) * time.Millisecond
+	if flushEvery <= 0 {
+		flushEvery = time.Second
+	}
+	timeout := time.Duration(s.config.WriteRequestTimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	var (
+		pending    []writeRequest
+		combined   = ptrace.NewTraces()
+		tenant     string
+		spanCount  int
+		byteCount  int
+		timer      = time.NewTimer(time.Hour)
+		timerArmed bool
+	)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
+
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if timerArmed && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerArmed = false
+		batchCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := s.writeTracesNow(batchCtx, combined, tenant)
+		cancel()
+		for _, req := range pending {
+			req.result <- err
+		}
+		pending = nil
+		combined = ptrace.NewTraces()
+		tenant = ""
+		spanCount = 0
+		byteCount = 0
+	}
+
+	for {
+		select {
+		case req := <-s.writeQueue:
+			if err := req.ctx.Err(); err != nil {
+				req.result <- err
+				continue
+			}
+			if len(pending) > 0 && (req.tenant != tenant ||
+				spanCount+req.spanCount > maxSpans ||
+				byteCount+req.byteCount > maxBytes) {
+				flush()
+			}
+			if len(pending) == 0 {
+				tenant = req.tenant
+				timer.Reset(flushEvery)
+				timerArmed = true
+			}
+			appendTraces(combined, req.traces)
+			pending = append(pending, req)
+			spanCount += req.spanCount
+			byteCount += req.byteCount
+			if spanCount >= maxSpans || byteCount >= maxBytes {
+				flush()
+			}
+		case <-timer.C:
+			timerArmed = false
+			flush()
+		case <-s.writeStop:
+			flush()
+			return
+		}
+	}
+}
+
+func appendTraces(dst, src ptrace.Traces) {
+	for i := 0; i < src.ResourceSpans().Len(); i++ {
+		src.ResourceSpans().At(i).CopyTo(dst.ResourceSpans().AppendEmpty())
+	}
+}
+
+// upsertTraceIndex derives every touched trace/day from the authoritative span
+// table after the span load succeeds. It therefore preserves whole-trace
+// min/max time and the full service set across retried and out-of-order writes.
+func (s *Store) upsertTraceIndex(ctx context.Context, touched []map[string]any) error {
+	if len(touched) == 0 {
+		return nil
+	}
+	where, args := touchedTraceDaysPredicate(touched)
+	if err := s.waitForTouchedTraceDays(ctx, where, args, len(touched)); err != nil {
+		return err
+	}
+	query := `
+INSERT INTO jaeger_trace_index
+  (tenant_id, trace_id_hi, trace_id_lo, span_day, start_time_unix_nano, end_time_unix_nano, service_names)
+SELECT tenant_id, trace_id_hi, trace_id_lo, span_day,
+       MIN(start_time_unix_nano),
+       MAX(start_time_unix_nano + duration_nano),
+       parse_json(concat('[', group_concat(DISTINCT substring(json_string(json_array(service_name)), 2, length(json_string(json_array(service_name))) - 2)), ']'))
+FROM jaeger_spans
+WHERE ` + where + `
+GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day`
+	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("%w: aggregate touched trace index rows: %v", tracestore.ErrUnavailable, err)
+	}
+	return nil
+}
+
+func touchedTraceDaysPredicate(touched []map[string]any) (string, []any) {
+	var where strings.Builder
+	args := make([]any, 0, len(touched)*4)
+	for i, row := range touched {
+		if i > 0 {
+			where.WriteString(" OR ")
+		}
+		where.WriteString("(tenant_id = ? AND trace_id_hi = ? AND trace_id_lo = ? AND span_day = ?)")
+		args = append(args, row["tenant_id"], row["trace_id_hi"], row["trace_id_lo"], row["span_day"])
+	}
+	return where.String(), args
+}
+
+func (s *Store) waitForTouchedTraceDays(ctx context.Context, where string, args []any, expected int) error {
+	query := `
+SELECT COUNT(*) FROM (
+  SELECT tenant_id, trace_id_hi, trace_id_lo, span_day
+  FROM jaeger_spans
+  WHERE ` + where + `
+  GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day
+) visible_trace_days`
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var visible int
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&visible); err != nil {
+			return fmt.Errorf("%w: verify span publication: %v", tracestore.ErrUnavailable, err)
+		}
+		if visible >= expected {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: spans were accepted but not queryable before timeout: %v",
+				tracestore.ErrUnavailable, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // validateTraces rejects spans with a zero trace ID or span ID. Duplicate span
@@ -185,12 +421,77 @@ func validateTraces(td ptrace.Traces) error {
 }
 
 func (s *Store) streamLoad(ctx context.Context, table string, rows []map[string]any) error {
-	body, err := json.Marshal(rows)
+	batches, err := marshalStreamLoadBatches(
+		rows,
+		s.config.WriteBatchMaxSpans,
+		s.config.WriteBatchMaxBytes,
+	)
 	if err != nil {
 		return fmt.Errorf("marshal rows: %w", err)
 	}
-	atomic.AddUint64(&s.slAttempts, 1)
+	for _, body := range batches {
+		if err := s.streamLoadBatch(ctx, table, body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
+func marshalStreamLoadBatches(rows []map[string]any, maxRows, maxBytes int) ([][]byte, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if maxRows <= 0 {
+		maxRows = len(rows)
+	}
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+
+	var (
+		batches [][]byte
+		batch   = make([]json.RawMessage, 0, min(len(rows), maxRows))
+		size    = 2 // JSON array brackets
+	)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		body, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		batches = append(batches, body)
+		batch = make([]json.RawMessage, 0, min(len(rows), maxRows))
+		size = 2
+		return nil
+	}
+
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return nil, err
+		}
+		addedBytes := len(encoded)
+		if len(batch) > 0 {
+			addedBytes++ // comma
+		}
+		if len(batch) > 0 && (len(batch) >= maxRows || size+addedBytes > maxBytes) {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			addedBytes = len(encoded)
+		}
+		batch = append(batch, encoded)
+		size += addedBytes
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return batches, nil
+}
+
+func (s *Store) streamLoadBatch(ctx context.Context, table string, body []byte) error {
 	attempts := s.config.WriteMaxAttempts
 	if attempts <= 0 {
 		attempts = 1
@@ -202,13 +503,17 @@ func (s *Store) streamLoad(ctx context.Context, table string, rows []map[string]
 
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
+		atomic.AddUint64(&s.slAttempts, 1)
 		lastErr = s.streamLoadOnce(ctx, table, body)
 		if lastErr == nil {
 			return nil
 		}
 		if !isTransientStreamLoadError(lastErr) {
 			atomic.AddUint64(&s.slPermanent, 1)
-			return lastErr
+			if errors.Is(lastErr, tracestore.ErrPermissionDenied) || errors.Is(lastErr, tracestore.ErrRejected) {
+				return lastErr
+			}
+			return fmt.Errorf("%w: %v", tracestore.ErrRejected, lastErr)
 		}
 		if attempt == attempts {
 			break
@@ -226,14 +531,18 @@ func (s *Store) streamLoad(ctx context.Context, table string, rows []map[string]
 		}
 	}
 	atomic.AddUint64(&s.slFailed, 1)
-	return lastErr
+	return fmt.Errorf("%w: %v", tracestore.ErrUnavailable, lastErr)
 }
 
 // streamLoadOnce performs one Stream Load HTTP PUT with 307-redirect handling
 // and returns success or a classified error. streamLoadError.transient marks
 // retryable failures; other errors are permanent.
 func (s *Store) streamLoadOnce(ctx context.Context, table string, body []byte) error {
-	url := fmt.Sprintf("http://%s:%d/api/%s/%s/_stream_load",
+	scheme := "http"
+	if s.config.StarRocksTLSEnabled {
+		scheme = "https"
+	}
+	url := fmt.Sprintf("%s://%s:%d/api/%s/%s/_stream_load", scheme,
 		s.config.Host, s.config.HTTPPort, s.database, table)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
 	if err != nil {
@@ -258,10 +567,10 @@ func (s *Store) streamLoadOnce(ctx context.Context, table string, body []byte) e
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: auth %d: %s", table, resp.StatusCode, string(respBody))}
+		return &streamLoadError{transient: false, err: fmt.Errorf("%w: stream load %s: auth %d: %s", tracestore.ErrPermissionDenied, table, resp.StatusCode, string(respBody))}
 	}
 	if resp.StatusCode == http.StatusBadRequest {
-		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: bad request: %s", table, string(respBody))}
+		return &streamLoadError{transient: false, err: fmt.Errorf("%w: stream load %s: bad request: %s", tracestore.ErrRejected, table, string(respBody))}
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests {
 		return &streamLoadError{transient: true, err: fmt.Errorf("stream load %s: status %d: %s", table, resp.StatusCode, string(respBody))}
@@ -270,17 +579,45 @@ func (s *Store) streamLoadOnce(ctx context.Context, table string, body []byte) e
 		return &streamLoadError{transient: false, err: fmt.Errorf("stream load %s: status %d: %s", table, resp.StatusCode, string(respBody))}
 	}
 	var slr streamLoadResponse
-	if err := json.Unmarshal(respBody, &slr); err == nil {
-		switch slr.Status {
-		case "Success", "Publish Timeout":
-			return nil
-		case "Label Already Exists":
-			// Deterministic PK upsert makes this a no-op; count as success.
-			return nil
+	if err := json.Unmarshal(respBody, &slr); err != nil {
+		return &streamLoadError{
+			transient: true,
+			err:       fmt.Errorf("stream load %s: invalid success response: %w", table, err),
 		}
-		return classifyStreamLoadStatus(table, slr)
 	}
-	return nil
+	switch slr.Status {
+	case "Success", "Publish Timeout":
+		return nil
+	case "Label Already Exists":
+		// Deterministic PK upsert makes this a no-op; count as success.
+		return nil
+	}
+	return classifyStreamLoadStatus(table, slr)
+}
+
+func redirectHostSet(cfg Config) map[string]struct{} {
+	allowed := map[string]struct{}{
+		normalizeRedirectHost(cfg.Host): {},
+	}
+	for _, host := range cfg.StreamLoadRedirectHosts {
+		host = normalizeRedirectHost(host)
+		if host != "" {
+			allowed[host] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+func redirectTargetAllowed(target string, allowed map[string]struct{}) bool {
+	target = normalizeRedirectHost(target)
+	if _, ok := allowed[target]; ok {
+		return true
+	}
+	return false
+}
+
+func normalizeRedirectHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 func classifyStreamLoadStatus(table string, slr streamLoadResponse) error {
@@ -324,12 +661,15 @@ var ErrIndexInconsistent = errors.New("starrocks: trace index inconsistent with 
 // end, and the distinct service set per (tenant, trace, day). Idempotent:
 // re-running produces the same rows via PK upsert.
 func RebuildTraceIndex(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
+	if db == nil {
+		return tracestore.ErrUnavailable
+	}
 	_, err := db.ExecContext(ctx, `
 INSERT INTO jaeger_trace_index (tenant_id, trace_id_hi, trace_id_lo, span_day, start_time_unix_nano, end_time_unix_nano, service_names)
 SELECT tenant_id, trace_id_hi, trace_id_lo, span_day,
        MIN(start_time_unix_nano),
        MAX(start_time_unix_nano + duration_nano),
-       CONCAT('[', GROUP_CONCAT(DISTINCT CONCAT('"', service_name, '"')), ']')
+       parse_json(concat('[', group_concat(DISTINCT substring(json_string(json_array(service_name)), 2, length(json_string(json_array(service_name))) - 2)), ']'))
 FROM jaeger_spans
 WHERE tenant_id = ? AND start_time_unix_nano >= ? AND start_time_unix_nano <= ?
 GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day`,
@@ -345,6 +685,7 @@ GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day`,
 func (s *Store) GetTraces(ctx context.Context, params ...tracestore.GetTraceParams) iter.Seq2[[]ptrace.Traces, error] {
 	return func(yield func([]ptrace.Traces, error) bool) {
 		if s.db == nil {
+			yield(nil, tracestore.ErrUnavailable)
 			return
 		}
 		tenant := tenantFromContext(ctx)
@@ -485,7 +826,7 @@ func (s *Store) readTrace(ctx context.Context, traceID pcommon.TraceID, tenant s
 
 func (s *Store) GetServices(ctx context.Context) ([]string, error) {
 	if s.db == nil {
-		return nil, nil
+		return nil, tracestore.ErrUnavailable
 	}
 	tenant := tenantFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx,
@@ -508,7 +849,7 @@ func (s *Store) GetServices(ctx context.Context) ([]string, error) {
 
 func (s *Store) GetOperations(ctx context.Context, q tracestore.OperationQueryParams) ([]tracestore.Operation, error) {
 	if s.db == nil {
-		return nil, nil
+		return nil, tracestore.ErrUnavailable
 	}
 	tenant := tenantFromContext(ctx)
 	var sb strings.Builder
@@ -579,68 +920,16 @@ func (s *Store) FindTraceIDs(ctx context.Context, q tracestore.TraceQueryParams)
 	}
 }
 
-// findTraceIDs runs the FindTraces query plan: span-level filters (service,
-// operation, duration) on jaeger_spans, grouped to distinct trace IDs, with the
-// trace-level time range applied as a HAVING on MIN(start_time). Results are
-// sorted by trace start DESC and limited BEFORE the caller reads full spans.
-// The service filter matches any span of the trace (not just the root).
+// findTraceIDs first obtains distinct IDs using span-level filters, then joins
+// the trace index for whole-trace time bounds, ordering, and limit.
 func (s *Store) findTraceIDs(ctx context.Context, q tracestore.TraceQueryParams) ([]tracestore.FoundTraceID, error) {
 	if s.db == nil {
-		return nil, nil
+		return nil, tracestore.ErrUnavailable
 	}
 	tenant := tenantFromContext(ctx)
-	limit := q.SearchDepth
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
+	query, args := buildFindTraceIDsQuery(tenant, q)
 
-	var sb strings.Builder
-	sb.WriteString("SELECT s.trace_id_hi, s.trace_id_lo, MIN(s.start_time_unix_nano) AS trace_start, MAX(s.start_time_unix_nano + s.duration_nano) AS trace_end FROM jaeger_spans s")
-
-	args := []any{}
-	tagArgs, tagJoin := tagAndJoin(tenant, q.Attributes)
-	if tagJoin != "" {
-		sb.WriteString(" ")
-		sb.WriteString(tagJoin)
-		args = append(args, tagArgs...)
-	}
-	sb.WriteString(" WHERE s.tenant_id = ?")
-	args = append(args, tenant)
-	if q.ServiceName != "" {
-		sb.WriteString(" AND s.service_name = ?")
-		args = append(args, q.ServiceName)
-	}
-	if q.OperationName != "" {
-		sb.WriteString(" AND s.operation_name = ?")
-		args = append(args, q.OperationName)
-	}
-	if q.DurationMin > 0 {
-		sb.WriteString(" AND s.duration_nano >= ?")
-		args = append(args, q.DurationMin.Nanoseconds())
-	}
-	if q.DurationMax > 0 {
-		sb.WriteString(" AND s.duration_nano <= ?")
-		args = append(args, q.DurationMax.Nanoseconds())
-	}
-	sb.WriteString(" GROUP BY s.trace_id_hi, s.trace_id_lo")
-	if !q.StartTimeMin.IsZero() || !q.StartTimeMax.IsZero() {
-		sb.WriteString(" HAVING 1=1")
-		if !q.StartTimeMin.IsZero() {
-			sb.WriteString(" AND trace_start >= ?")
-			args = append(args, q.StartTimeMin.UnixNano())
-		}
-		if !q.StartTimeMax.IsZero() {
-			sb.WriteString(" AND trace_start <= ?")
-			args = append(args, q.StartTimeMax.UnixNano())
-		}
-	}
-	sb.WriteString(" ORDER BY trace_start DESC LIMIT ?")
-	args = append(args, limit)
-
-	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("find traces: %w", err)
 	}
@@ -660,9 +949,76 @@ func (s *Store) findTraceIDs(ctx context.Context, q tracestore.TraceQueryParams)
 	return out, rows.Err()
 }
 
+func buildFindTraceIDsQuery(tenant string, q tracestore.TraceQueryParams) (string, []any) {
+	limit := q.SearchDepth
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+
+	var matches strings.Builder
+	matches.WriteString("SELECT DISTINCT s.tenant_id, s.trace_id_hi, s.trace_id_lo FROM jaeger_spans s")
+
+	args := []any{}
+	tagArgs, tagJoin := tagAndJoin(tenant, q.Attributes)
+	if tagJoin != "" {
+		matches.WriteString(" ")
+		matches.WriteString(tagJoin)
+		args = append(args, tagArgs...)
+	}
+	matches.WriteString(" WHERE s.tenant_id = ?")
+	args = append(args, tenant)
+	if q.ServiceName != "" {
+		matches.WriteString(" AND s.service_name = ?")
+		args = append(args, q.ServiceName)
+	}
+	if q.OperationName != "" {
+		matches.WriteString(" AND s.operation_name = ?")
+		args = append(args, q.OperationName)
+	}
+	if q.DurationMin > 0 {
+		matches.WriteString(" AND s.duration_nano >= ?")
+		args = append(args, q.DurationMin.Nanoseconds())
+	}
+	if q.DurationMax > 0 {
+		matches.WriteString(" AND s.duration_nano <= ?")
+		args = append(args, q.DurationMax.Nanoseconds())
+	}
+
+	var query strings.Builder
+	query.WriteString(`
+SELECT m.trace_id_hi, m.trace_id_lo,
+       MIN(i.start_time_unix_nano) AS trace_start,
+       MAX(i.end_time_unix_nano) AS trace_end
+FROM (`)
+	query.WriteString(matches.String())
+	query.WriteString(`) m
+INNER JOIN jaeger_trace_index i
+  ON i.tenant_id = m.tenant_id
+ AND i.trace_id_hi = m.trace_id_hi
+ AND i.trace_id_lo = m.trace_id_lo
+GROUP BY m.trace_id_hi, m.trace_id_lo`)
+	if !q.StartTimeMin.IsZero() || !q.StartTimeMax.IsZero() {
+		query.WriteString(" HAVING 1=1")
+		if !q.StartTimeMin.IsZero() {
+			query.WriteString(" AND trace_start >= ?")
+			args = append(args, q.StartTimeMin.UnixNano())
+		}
+		if !q.StartTimeMax.IsZero() {
+			query.WriteString(" AND trace_start <= ?")
+			args = append(args, q.StartTimeMax.UnixNano())
+		}
+	}
+	query.WriteString(" ORDER BY trace_start DESC LIMIT ?")
+	args = append(args, limit)
+	return query.String(), args
+}
+
 func (s *Store) GetDependencies(ctx context.Context, q depstore.QueryParameters) ([]*storagev2.Dependency, error) {
 	if s.db == nil {
-		return nil, nil
+		return nil, tracestore.ErrUnavailable
 	}
 	tenant := tenantFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx,
@@ -696,6 +1052,7 @@ func (s *Store) GetDependencies(ctx context.Context, q depstore.QueryParameters)
 // ---------- mapping ----------
 
 func mapTracesToRows(td ptrace.Traces, tenant string) (spans []map[string]any, index []map[string]any) {
+	indexKeys := make(map[string]struct{})
 	for i := 0; i < td.ResourceSpans().Len(); i++ {
 		rs := td.ResourceSpans().At(i)
 		svc := serviceName(rs.Resource().Attributes())
@@ -737,15 +1094,16 @@ func mapTracesToRows(td ptrace.Traces, tenant string) (spans []map[string]any, i
 					"scope_name":           scopeName,
 					"scope_version":        scopeVersion,
 				})
-				index = append(index, map[string]any{
-					"tenant_id":            tenant,
-					"trace_id_hi":          hi,
-					"trace_id_lo":          lo,
-					"span_day":             day,
-					"start_time_unix_nano": startNano,
-					"end_time_unix_nano":   endNano,
-					"service_names":        []string{svc},
-				})
+				indexKey := fmt.Sprintf("%s\x00%d\x00%d\x00%s", tenant, hi, lo, day)
+				if _, seen := indexKeys[indexKey]; !seen {
+					indexKeys[indexKey] = struct{}{}
+					index = append(index, map[string]any{
+						"tenant_id":   tenant,
+						"trace_id_hi": hi,
+						"trace_id_lo": lo,
+						"span_day":    day,
+					})
+				}
 			}
 		}
 	}
@@ -820,7 +1178,13 @@ func typedToValue(in any, v pcommon.Value) {
 	case "int":
 		v.SetInt(toInt64(m["v"]))
 	case "double":
-		if d, ok := m["v"].(float64); ok {
+		switch d := m["v"].(type) {
+		case json.Number:
+			value, err := d.Float64()
+			if err == nil {
+				v.SetDouble(value)
+			}
+		case float64:
 			v.SetDouble(d)
 		}
 	case "bool":
@@ -874,7 +1238,7 @@ func jsonToEvents(raw []byte, es ptrace.SpanEventSlice) error {
 		return nil
 	}
 	var arr []map[string]any
-	if err := json.Unmarshal(raw, &arr); err != nil {
+	if err := decodeJSON(raw, &arr); err != nil {
 		return err
 	}
 	for _, m := range arr {
@@ -918,7 +1282,7 @@ func jsonToLinks(raw []byte, ls ptrace.SpanLinkSlice) error {
 		return nil
 	}
 	var arr []map[string]any
-	if err := json.Unmarshal(raw, &arr); err != nil {
+	if err := decodeJSON(raw, &arr); err != nil {
 		return err
 	}
 	for _, m := range arr {
@@ -958,15 +1322,25 @@ func jsonToMap(raw []byte) map[string]any {
 		return map[string]any{}
 	}
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := decodeJSON(raw, &m); err != nil {
 		return map[string]any{}
 	}
 	return m
 }
 
-// toInt64 coerces a JSON-decoded number (float64) to int64.
+func decodeJSON(raw []byte, dest any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode(dest)
+}
+
+// toInt64 accepts both new UseNumber values and float64 values written by
+// earlier releases.
 func toInt64(v any) int64 {
 	switch n := v.(type) {
+	case json.Number:
+		value, _ := strconv.ParseInt(n.String(), 10, 64)
+		return value
 	case float64:
 		return int64(n)
 	case int64:
@@ -975,18 +1349,6 @@ func toInt64(v any) int64 {
 		return int64(n)
 	}
 	return 0
-}
-
-// tenantFromContext returns the tenant from the gRPC "x-tenant-id" metadata
-// key (set by a trusted gateway), defaulting to DefaultTenant. Callers cannot
-// override it arbitrarily on the wire without the trusted header.
-func tenantFromContext(ctx context.Context) string {
-	if md, ok := metadata.FromIncomingContext(ctx); ok {
-		if vals := md.Get("x-tenant-id"); len(vals) > 0 && vals[0] != "" {
-			return vals[0]
-		}
-	}
-	return DefaultTenant
 }
 
 func placeholders(n int) string {
@@ -998,10 +1360,6 @@ func placeholders(n int) string {
 		out = append(out, '?')
 	}
 	return string(out)
-}
-
-func emptySeq[T any]() iter.Seq2[T, error] {
-	return func(func(T, error) bool) {}
 }
 
 // ---------- T06 tag support ----------
@@ -1117,8 +1475,8 @@ func tagAndJoin(tenant string, attrs pcommon.Map) ([]any, string) {
 	attrs.Range(func(key string, v pcommon.Value) bool {
 		alias := fmt.Sprintf("t%d", idx)
 		joins.WriteString(fmt.Sprintf(
-			" INNER JOIN jaeger_tags %s ON %s.tenant_id = s.tenant_id AND %s.trace_id_hi = s.trace_id_hi AND %s.trace_id_lo = s.trace_id_lo AND %s.span_id = s.span_id AND %s.tag_key = ?",
-			alias, alias, alias, alias, alias, alias))
+			" INNER JOIN jaeger_tags %s ON %s.tenant_id = s.tenant_id AND %s.trace_id_hi = s.trace_id_hi AND %s.trace_id_lo = s.trace_id_lo AND %s.span_id = s.span_id AND %s.span_day = s.span_day AND %s.tag_key = ?",
+			alias, alias, alias, alias, alias, alias, alias))
 		args = append(args, key)
 		switch v.Type() {
 		case pcommon.ValueTypeStr:
@@ -1147,7 +1505,10 @@ func tagAndJoin(tenant string, attrs pcommon.Map) ([]any, string) {
 // the authoritative jaeger_spans.span_attrs / resource_attrs JSON. Only keys in
 // `allow` are indexed. Repeated calls are idempotent (PK upsert).
 func RebuildTags(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64, allow map[string]bool) error {
-	if db == nil || len(allow) == 0 {
+	if db == nil {
+		return tracestore.ErrUnavailable
+	}
+	if len(allow) == 0 {
 		return nil
 	}
 	// Read every (span_day, trace_id, span_id) touched in range along with its
@@ -1228,6 +1589,19 @@ type TTLResult struct {
 // number of partitions dropped. Works in both shared-nothing and shared-data
 // (uses standard ALTER TABLE DROP PARTITION, no topology-specific operations).
 func DropExpiredPartitions(ctx context.Context, db *sql.DB, table, beforeDate string) (int, error) {
+	if db == nil {
+		return 0, tracestore.ErrUnavailable
+	}
+	allowedTables := map[string]struct{}{
+		"jaeger_spans":               {},
+		"jaeger_trace_index":         {},
+		"jaeger_tags":                {},
+		"jaeger_service_ops":         {},
+		"jaeger_dependencies_hourly": {},
+	}
+	if _, ok := allowedTables[table]; !ok {
+		return 0, fmt.Errorf("unsupported TTL table %q", table)
+	}
 	rows, err := db.QueryContext(ctx, "SHOW PARTITIONS FROM "+table)
 	if err != nil {
 		return 0, fmt.Errorf("show partitions %s: %w", table, err)
@@ -1247,6 +1621,10 @@ func DropExpiredPartitions(ctx context.Context, db *sql.DB, table, beforeDate st
 		}
 		name := vals[1].String // PartitionName (second column; first is PartitionId)
 		parts = append(parts, partInfo{name: name})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
 	}
 	rows.Close()
 
@@ -1272,6 +1650,7 @@ func DropExpiredPartitions(ctx context.Context, db *sql.DB, table, beforeDate st
 // tags use RetentionDays; service_ops and dependencies use DerivedRetentionDays.
 // Partial failures are collected in TTLResult.Errors (does not short-circuit).
 func RunTTL(ctx context.Context, db *sql.DB, cfg Config) TTLResult {
+	cfg.applyDefaults()
 	result := TTLResult{}
 	cutoff := time.Now().UTC().AddDate(0, 0, -cfg.RetentionDays).Format("2006-01-02")
 	derivedCutoff := time.Now().UTC().AddDate(0, 0, -cfg.DerivedRetentionDays).Format("2006-01-02")
@@ -1345,7 +1724,7 @@ func mapTracesToCatalogRows(td ptrace.Traces, tenant string) []map[string]any {
 // range from the authoritative jaeger_spans. Idempotent (PK upsert).
 func RebuildCatalog(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
 	if db == nil {
-		return nil
+		return tracestore.ErrUnavailable
 	}
 	_, err := db.ExecContext(ctx, `
 INSERT INTO jaeger_service_ops (hour_bucket, tenant_id, service_name, operation_name, span_kind)
@@ -1403,7 +1782,7 @@ func spanKindStringToInt(s string) int {
 // service produce a dependency edge (Jaeger semantic). Idempotent: PK upsert.
 func AggregateDependencies(ctx context.Context, db *sql.DB, tenant string, startUnixNano, endUnixNano int64) error {
 	if db == nil {
-		return nil
+		return tracestore.ErrUnavailable
 	}
 	_, err := db.ExecContext(ctx, `
 INSERT INTO jaeger_dependencies_hourly (hour_bucket, tenant_id, parent_service, child_service, call_count)

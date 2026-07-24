@@ -49,19 +49,7 @@ func run(cmd *cobra.Command, _ []string) error {
 		}
 	}
 
-	srvCfg := server.Config{
-		GRPCAddr: v.GetString("grpc.addr"),
-		HTTPAddr: v.GetString("http.addr"),
-		StarRocks: starrocks.Config{
-			Host:      v.GetString("starrocks.host"),
-			MySQLPort: v.GetInt("starrocks.mysql_port"),
-			HTTPPort:  v.GetInt("starrocks.http_port"),
-			User:      v.GetString("starrocks.user"),
-			Password:  v.GetString("starrocks.password"),
-			Database:  v.GetString("starrocks.database"),
-		},
-		StarRocksSet: v.IsSet("starrocks"),
-	}
+	srvCfg := serverConfigFromViper(v)
 
 	srv, err := server.New(srvCfg)
 	if err != nil {
@@ -76,4 +64,59 @@ func run(cmd *cobra.Command, _ []string) error {
 	<-sigCh
 	srv.Stop()
 	return nil
+}
+
+func serverConfigFromViper(v *viper.Viper) server.Config {
+	return server.Config{
+		GRPCAddr:          v.GetString("grpc.addr"),
+		HTTPAddr:          v.GetString("http.addr"),
+		GRPCTLSCertFile:   v.GetString("grpc.tls.cert_file"),
+		GRPCTLSKeyFile:    v.GetString("grpc.tls.key_file"),
+		GRPCTLSCAFile:     v.GetString("grpc.tls.ca_file"),
+		TrustTenantHeader: v.GetBool("tenant.trust_header"),
+		StarRocks: starrocks.Config{
+			Host:                        v.GetString("starrocks.host"),
+			MySQLPort:                   v.GetInt("starrocks.mysql_port"),
+			HTTPPort:                    v.GetInt("starrocks.http_port"),
+			User:                        v.GetString("starrocks.user"),
+			Password:                    v.GetString("starrocks.password"),
+			Database:                    v.GetString("starrocks.database"),
+			TagAllowlist:                v.GetStringSlice("starrocks.tag_allowlist"),
+			SkipMigrate:                 v.GetBool("starrocks.skip_migrate"),
+			WriteBatchMaxSpans:          v.GetInt("starrocks.write_batch_max_spans"),
+			WriteBatchMaxBytes:          v.GetInt("starrocks.write_batch_max_bytes"),
+			WriteFlushIntervalMS:        v.GetInt("starrocks.write_flush_interval_ms"),
+			WriteMaxConcurrency:         v.GetInt("starrocks.write_max_concurrency"),
+			WriteRequestTimeoutMS:       v.GetInt("starrocks.write_request_timeout_ms"),
+			WriteMaxAttempts:            v.GetInt("starrocks.write_max_attempts"),
+			WriteBackoffBaseMS:          v.GetInt("starrocks.write_backoff_base_ms"),
+			RetentionDays:               v.GetInt("starrocks.retention_days"),
+			DerivedRetentionDays:        v.GetInt("starrocks.derived_retention_days"),
+			MaintenanceIntervalMinutes:  v.GetInt("starrocks.maintenance_interval_minutes"),
+			DependencyLateWindowMinutes: v.GetInt("starrocks.dependency_late_window_minutes"),
+			StarRocksTLSEnabled:         v.GetBool("starrocks.tls_enabled"),
+			StarRocksTLSCAFile:          v.GetString("starrocks.tls_ca_file"),
+			StreamLoadRedirectHosts:     v.GetStringSlice("starrocks.stream_load_redirect_hosts"),
+			StreamLoadMaxRedirects:      v.GetInt("starrocks.stream_load_max_redirects"),
+		},
+		StarRocksSet: starRocksConfigured(v),
+	}
+}
+
+func starRocksConfigured(v *viper.Viper) bool {
+	if v.InConfig("starrocks") {
+		return true
+	}
+	for _, key := range []string{
+		"starrocks.host",
+		"starrocks.mysql_port",
+		"starrocks.http_port",
+		"starrocks.user",
+		"starrocks.database",
+	} {
+		if v.IsSet(key) {
+			return true
+		}
+	}
+	return false
 }

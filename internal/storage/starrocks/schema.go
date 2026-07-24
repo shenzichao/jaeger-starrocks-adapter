@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -53,6 +54,16 @@ CREATE TABLE IF NOT EXISTS schema_versions (
 ) ENGINE = OLAP
 PRIMARY KEY (version)
 DISTRIBUTED BY HASH(version) BUCKETS 1
+`
+
+const maintenanceWatermarksDDL = `
+CREATE TABLE IF NOT EXISTS maintenance_watermarks (
+  job_name                VARCHAR(128) NOT NULL,
+  watermark_unix_nano     BIGINT NOT NULL,
+  updated_at_unix_nano    BIGINT NOT NULL
+) ENGINE = OLAP
+PRIMARY KEY (job_name)
+DISTRIBUTED BY HASH(job_name) BUCKETS 1
 `
 
 const spansDDL = `
@@ -143,6 +154,7 @@ DISTRIBUTED BY HASH(tenant_id, parent_service) BUCKETS 1
 type migration struct {
 	version int64
 	stmts   []string
+	apply   func(context.Context, *sql.DB) error
 }
 
 // jaegerServiceOpsDDL is the hour-bucketed service/operation catalog used by
@@ -167,7 +179,8 @@ var migrations = []migration{
 	{version: 2, stmts: []string{jaegerTagsDDL}},
 	{version: 3, stmts: []string{jaegerServiceOpsDDL}},
 	{version: 4, stmts: []string{jaegerDepsDDL}},
-	{version: 5, stmts: []string{"DROP TABLE IF EXISTS jaeger_trace_index", traceIndexDDL}},
+	{version: 5, apply: migrateTraceIndexV5},
+	{version: 6, stmts: []string{maintenanceWatermarksDDL}},
 }
 
 // Migrate applies all pending schema versions idempotently. Re-running does not
@@ -185,6 +198,11 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		if applied {
 			continue
 		}
+		if m.apply != nil {
+			if err := m.apply(ctx, db); err != nil {
+				return fmt.Errorf("migration %d: %w", m.version, err)
+			}
+		}
 		for _, stmt := range m.stmts {
 			if _, err := db.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("migration %d: %w", m.version, err)
@@ -195,6 +213,48 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			m.version, time.Now().UnixNano()); err != nil {
 			return fmt.Errorf("record migration %d: %w", m.version, err)
 		}
+	}
+	return nil
+}
+
+// migrateTraceIndexV5 replaces the old unpartitioned derived index without a
+// window where the live name is empty. StarRocks SWAP is synchronous and
+// atomic. If a process stops after the swap but before recording the version,
+// SHOW CREATE detects the partitioned live table and the retry only cleans up
+// the old shadow.
+func migrateTraceIndexV5(ctx context.Context, db *sql.DB) error {
+	var tableName, createSQL string
+	if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE jaeger_trace_index").Scan(&tableName, &createSQL); err != nil {
+		return fmt.Errorf("inspect trace index: %w", err)
+	}
+	if strings.Contains(strings.ToUpper(createSQL), "PARTITION BY") {
+		_, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS jaeger_trace_index_v5")
+		return err
+	}
+
+	if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS jaeger_trace_index_v5"); err != nil {
+		return fmt.Errorf("remove stale shadow: %w", err)
+	}
+	shadowDDL := strings.Replace(traceIndexDDL, "jaeger_trace_index", "jaeger_trace_index_v5", 1)
+	if _, err := db.ExecContext(ctx, shadowDDL); err != nil {
+		return fmt.Errorf("create shadow: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO jaeger_trace_index_v5
+  (tenant_id, trace_id_hi, trace_id_lo, span_day, start_time_unix_nano, end_time_unix_nano, service_names)
+SELECT tenant_id, trace_id_hi, trace_id_lo, span_day,
+       MIN(start_time_unix_nano),
+       MAX(start_time_unix_nano + duration_nano),
+       parse_json(concat('[', group_concat(DISTINCT substring(json_string(json_array(service_name)), 2, length(json_string(json_array(service_name))) - 2)), ']'))
+FROM jaeger_spans
+GROUP BY tenant_id, trace_id_hi, trace_id_lo, span_day`); err != nil {
+		return fmt.Errorf("backfill shadow: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE jaeger_trace_index SWAP WITH jaeger_trace_index_v5"); err != nil {
+		return fmt.Errorf("swap shadow: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, "DROP TABLE IF EXISTS jaeger_trace_index_v5"); err != nil {
+		return fmt.Errorf("drop old trace index: %w", err)
 	}
 	return nil
 }
@@ -215,12 +275,19 @@ func versionApplied(ctx context.Context, db *sql.DB, version int64) (bool, error
 // NewDB opens a connection pool to the StarRocks FE MySQL port, creating the
 // target database if it does not yet exist.
 func NewDB(ctx context.Context, cfg Config) (*sql.DB, error) {
+	if err := cfg.Validate(true); err != nil {
+		return nil, err
+	}
 	dbName := cfg.Database
 	if dbName == "" {
 		dbName = defaultDatabase
 	}
 
-	admin, err := sql.Open("mysql", adminDSN(cfg))
+	tlsParameter, err := mysqlTLSParameter(cfg)
+	if err != nil {
+		return nil, err
+	}
+	admin, err := sql.Open("mysql", adminDSN(cfg, tlsParameter))
 	if err != nil {
 		return nil, fmt.Errorf("open admin connection: %w", err)
 	}
@@ -229,23 +296,17 @@ func NewDB(ctx context.Context, cfg Config) (*sql.DB, error) {
 		return nil, fmt.Errorf("create database %s: %w", dbName, err)
 	}
 
-	db, err := sql.Open("mysql", dbDSN(cfg, dbName))
+	db, err := sql.Open("mysql", dbDSN(cfg, dbName, tlsParameter))
 	if err != nil {
 		return nil, fmt.Errorf("open db connection: %w", err)
 	}
 	return db, nil
 }
 
-func adminDSN(cfg Config) string {
-	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/?timeout=10s&readTimeout=60s&writeTimeout=30s&parseTime=true&interpolateParams=true",
-		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort,
-	)
+func adminDSN(cfg Config, tlsParameter string) string {
+	return formatMySQLDSN(cfg, "", tlsParameter, 10*time.Second, 60*time.Second, 30*time.Second)
 }
 
-func dbDSN(cfg Config, dbName string) string {
-	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/%s?timeout=10s&readTimeout=60s&writeTimeout=30s&parseTime=true&interpolateParams=true",
-		cfg.User, cfg.Password, cfg.Host, cfg.MySQLPort, dbName,
-	)
+func dbDSN(cfg Config, dbName, tlsParameter string) string {
+	return formatMySQLDSN(cfg, dbName, tlsParameter, 10*time.Second, 60*time.Second, 30*time.Second)
 }

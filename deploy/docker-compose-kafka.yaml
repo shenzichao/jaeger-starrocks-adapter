@@ -1,36 +1,58 @@
-version: "3.8"
 services:
   starrocks:
-    image: starrocks/allin1-ubuntu:latest
+    image: starrocks/allin1-ubuntu:3.5.19
     ports: ["9030:9030", "8030:8030", "8040:8040"]
   kafka:
-    image: confluentinc/cp-kafka:latest
+    image: confluentinc/cp-kafka:7.6.12-1-ubi8
     ports: ["9092:9092"]
     environment:
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
   zookeeper:
-    image: confluentinc/cp-zookeeper:latest
+    image: confluentinc/cp-zookeeper:7.6.12-1-ubi8
     ports: ["2181:2181"]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: "2181"
   collector:
-    image: otel/opentelemetry-collector-contrib:latest
-    volumes: ["./kafka/collector-kafka.yaml:/etc/otelcol/config.yaml"]
+    image: otel/opentelemetry-collector-contrib:0.153.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - "./kafka/collector-kafka.yaml:/etc/otelcol/config.yaml:ro"
+      - "kafka-collector-storage:/var/lib/otelcol/storage"
+    ports: ["4317:4317"]
     environment:
       KAFKA_BROKERS: kafka:9092
     depends_on: [kafka]
   ingester:
-    image: otel/opentelemetry-collector-contrib:latest
-    volumes: ["./kafka/ingester-kafka.yaml:/etc/otelcol/config.yaml"]
+    image: otel/opentelemetry-collector-contrib:0.153.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - "./kafka/ingester-kafka.yaml:/etc/otelcol/config.yaml:ro"
+      - "kafka-ingester-storage:/var/lib/otelcol/storage"
     environment:
       KAFKA_BROKERS: kafka:9092
       ADAPTER_ADDR: adapter:17271
     depends_on: [kafka, adapter]
   adapter:
-    build: .
+    build: ..
     ports: ["17271:17271", "14270:14270"]
     environment:
       ADAPTER_STARROCKS_HOST: starrocks
       ADAPTER_STARROCKS_MYSQL_PORT: "9030"
       ADAPTER_STARROCKS_HTTP_PORT: "8030"
       ADAPTER_STARROCKS_USER: root
+      ADAPTER_STARROCKS_STREAM_LOAD_REDIRECT_HOSTS: starrocks
     depends_on: [starrocks]
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    command: ["--config=/etc/jaeger/config.yaml"]
+    volumes: ["./jaeger-query.yaml:/etc/jaeger/config.yaml:ro"]
+    ports: ["16686:16686"]
+    depends_on: [adapter]
+
+volumes:
+  kafka-collector-storage:
+  kafka-ingester-storage:

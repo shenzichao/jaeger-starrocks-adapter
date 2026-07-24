@@ -22,8 +22,8 @@ import (
 )
 
 // TestGRPCRoundTrip is the always-on public-protocol seam: it boots the adapter
-// in-process with the stub store and proves the wire path end-to-end without
-// requiring a real StarRocks. The env-gated real-StarRocks test lives below.
+// while StarRocks is unavailable and proves that the wire path reports
+// retryable failures instead of false success.
 func TestGRPCRoundTrip(t *testing.T) {
 	srv, err := server.New(server.Config{
 		GRPCAddr:     "127.0.0.1:0",
@@ -45,22 +45,20 @@ func TestGRPCRoundTrip(t *testing.T) {
 	// Write via the public OTLP TraceService surface.
 	otlpClient := ptraceotlp.NewGRPCClient(conn)
 	_, err = otlpClient.Export(ctx, ptraceotlp.NewExportRequestFromTraces(sampleTraces()))
-	require.NoError(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err),
+		"an unavailable backing store must never acknowledge an unpersisted write")
 
 	// Read via the Jaeger TraceReader surface.
 	trClient := storagev2.NewTraceReaderClient(conn)
 
-	svcResp, err := trClient.GetServices(ctx, &storagev2.GetServicesRequest{})
-	require.NoError(t, err)
-	assert.Empty(t, svcResp.GetServices())
+	_, err = trClient.GetServices(ctx, &storagev2.GetServicesRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 
-	opsResp, err := trClient.GetOperations(ctx, &storagev2.GetOperationsRequest{Service: "sample-svc"})
-	require.NoError(t, err)
-	assert.Empty(t, opsResp.GetOperations())
+	_, err = trClient.GetOperations(ctx, &storagev2.GetOperationsRequest{Service: "sample-svc"})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 
-	idsResp, err := trClient.FindTraceIDs(ctx, &storagev2.FindTraceIDsRequest{Query: &storagev2.TraceQueryParameters{}})
-	require.NoError(t, err)
-	assert.Empty(t, idsResp.GetTraceIds())
+	_, err = trClient.FindTraceIDs(ctx, &storagev2.FindTraceIDsRequest{Query: &storagev2.TraceQueryParameters{}})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 
 	// FindTraceSummaries MUST return codes.Unimplemented, not an empty success.
 	summaryStream, err := trClient.FindTraceSummaries(ctx, &storagev2.FindTraceSummariesRequest{Query: &storagev2.TraceQueryParameters{}})
@@ -72,15 +70,14 @@ func TestGRPCRoundTrip(t *testing.T) {
 
 	// DependencyReader surface.
 	depClient := storagev2.NewDependencyReaderClient(conn)
-	depResp, err := depClient.GetDependencies(ctx, &storagev2.GetDependenciesRequest{})
-	require.NoError(t, err)
-	assert.Empty(t, depResp.GetDependencies())
+	_, err = depClient.GetDependencies(ctx, &storagev2.GetDependenciesRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 
-	// gRPC health checking reports the registered services as SERVING.
+	// gRPC health reflects that storage-backed services cannot currently serve.
 	healthClient := grpchealth.NewHealthClient(conn)
 	hcResp, err := healthClient.Check(ctx, &grpchealth.HealthCheckRequest{Service: "jaeger.storage.v2.TraceReader"})
 	require.NoError(t, err)
-	assert.Equal(t, grpchealth.HealthCheckResponse_SERVING, hcResp.GetStatus())
+	assert.Equal(t, grpchealth.HealthCheckResponse_NOT_SERVING, hcResp.GetStatus())
 
 	// HTTP liveness endpoint is distinct from downstream readiness.
 	liveResp, err := http.Get("http://" + srv.HTTPAddr() + "/healthz/live")

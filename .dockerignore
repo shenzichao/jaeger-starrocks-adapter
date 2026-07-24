@@ -1,0 +1,7 @@
+.git
+.github
+.agents
+config.local.yaml
+bin
+docs
+test

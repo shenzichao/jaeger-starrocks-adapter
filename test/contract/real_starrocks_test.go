@@ -60,9 +60,8 @@ func TestContractAgainstRealStarRocks(t *testing.T) {
 	require.Equal(t, http.StatusOK, lastCode, "downstream never became ready against real StarRocks")
 
 	// Criterion 6 also requires calling the adapter via gRPC client while
-	// connected to real StarRocks. The stub store holds no data, so reads return
-	// empty; the assertion is that the full gRPC round-trip succeeds against a
-	// real-backed adapter.
+	// connected to real StarRocks. The assertion is that a persisted write and
+	// subsequent read RPC both succeed through the real-backed adapter.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

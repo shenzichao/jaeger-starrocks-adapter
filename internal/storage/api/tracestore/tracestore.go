@@ -14,6 +14,15 @@ import (
 // span ID. Callers should map it to gRPC codes.InvalidArgument.
 var ErrInvalidSpan = errors.New("tracestore: span has zero trace ID or span ID")
 
+// ErrUnavailable indicates that the backing store cannot currently satisfy the
+// request. Wire adapters should expose it as a retryable transport status.
+var ErrUnavailable = errors.New("tracestore: backing store unavailable")
+
+var (
+	ErrRejected         = errors.New("tracestore: request rejected by backing store")
+	ErrPermissionDenied = errors.New("tracestore: backing store permission denied")
+)
+
 type GetTraceParams struct {
 	TraceID pcommon.TraceID
 	Start   time.Time

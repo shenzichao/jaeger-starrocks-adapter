@@ -1,16 +1,32 @@
-version: "3.8"
 services:
   starrocks:
-    image: starrocks/allin1-ubuntu:latest
+    image: starrocks/allin1-ubuntu:3.5.19
     ports: ["9030:9030", "8030:8030", "8040:8040"]
     # Shared-nothing (存算一体): FE+BE in one container.
   adapter:
-    build: .
+    build: ..
     ports: ["17271:17271", "14270:14270"]
     environment:
       ADAPTER_STARROCKS_HOST: starrocks
       ADAPTER_STARROCKS_MYSQL_PORT: "9030"
       ADAPTER_STARROCKS_HTTP_PORT: "8030"
       ADAPTER_STARROCKS_USER: root
+      ADAPTER_STARROCKS_STREAM_LOAD_REDIRECT_HOSTS: starrocks
     depends_on: [starrocks]
-    # Collector sends OTLP directly to adapter:4317.
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.153.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - "./direct/collector.yaml:/etc/otelcol/config.yaml:ro"
+      - "direct-collector-storage:/var/lib/otelcol/storage"
+    ports: ["4317:4317", "4318:4318"]
+    depends_on: [adapter]
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    command: ["--config=/etc/jaeger/config.yaml"]
+    volumes: ["./jaeger-query.yaml:/etc/jaeger/config.yaml:ro"]
+    ports: ["16686:16686"]
+    depends_on: [adapter]
+
+volumes:
+  direct-collector-storage:

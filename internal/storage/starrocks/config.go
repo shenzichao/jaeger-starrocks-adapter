@@ -25,6 +25,7 @@ type Config struct {
 	Password     string   `mapstructure:"password"`
 	Database     string   `mapstructure:"database"`
 	TagAllowlist []string `mapstructure:"tag_allowlist"`
+	SkipMigrate  bool     `mapstructure:"skip_migrate"`
 
 	// T08 batched Stream Load knobs. All optional; safe defaults are applied in
 	// Validate. 0 or negative means "use default".
@@ -36,10 +37,18 @@ type Config struct {
 	WriteMaxAttempts      int `mapstructure:"write_max_attempts"`
 	WriteBackoffBaseMS    int `mapstructure:"write_backoff_base_ms"`
 	// T11 retention (days). 0 = default.
-	RetentionDays        int `mapstructure:"retention_days"`
-	DerivedRetentionDays int `mapstructure:"derived_retention_days"`
+	RetentionDays               int `mapstructure:"retention_days"`
+	DerivedRetentionDays        int `mapstructure:"derived_retention_days"`
+	MaintenanceIntervalMinutes  int `mapstructure:"maintenance_interval_minutes"`
+	DependencyLateWindowMinutes int `mapstructure:"dependency_late_window_minutes"`
 	// T12 TLS: if enabled, Stream Load uses https:// and MySQL uses tls=true.
-	StarRocksTLSEnabled bool `mapstructure:"starrocks_tls_enabled"`
+	StarRocksTLSEnabled bool   `mapstructure:"tls_enabled"`
+	StarRocksTLSCAFile  string `mapstructure:"tls_ca_file"`
+
+	// StreamLoadRedirectHosts is the explicit allowlist for FE redirects to
+	// BE/CN hosts. The configured FE host is always allowed.
+	StreamLoadRedirectHosts []string `mapstructure:"stream_load_redirect_hosts"`
+	StreamLoadMaxRedirects  int      `mapstructure:"stream_load_max_redirects"`
 }
 
 func (c *Config) Validate(set bool) error {
@@ -63,6 +72,12 @@ func (c *Config) Validate(set bool) error {
 	}
 	if strings.TrimSpace(c.User) == "" {
 		return fmt.Errorf("%w: user is required", ErrConfigInvalid)
+	}
+	if c.Database != "" && !validIdentifier(c.Database) {
+		return fmt.Errorf("%w: database must contain only letters, digits, and underscores", ErrConfigInvalid)
+	}
+	if c.StarRocksTLSCAFile != "" && !c.StarRocksTLSEnabled {
+		return fmt.Errorf("%w: tls_ca_file requires tls_enabled", ErrConfigInvalid)
 	}
 	return nil
 }
@@ -106,8 +121,30 @@ func (c *Config) applyDefaults() {
 	if c.DerivedRetentionDays <= 0 {
 		c.DerivedRetentionDays = 7
 	}
+	if c.MaintenanceIntervalMinutes <= 0 {
+		c.MaintenanceIntervalMinutes = 60
+	}
+	if c.DependencyLateWindowMinutes <= 0 {
+		c.DependencyLateWindowMinutes = 60
+	}
+	if c.StreamLoadMaxRedirects <= 0 {
+		c.StreamLoadMaxRedirects = 5
+	}
 }
 
 func validPort(port int) bool {
 	return port >= 1 && port <= 65535
+}
+
+func validIdentifier(value string) bool {
+	if value == "" || len(value) > 64 {
+		return false
+	}
+	for _, r := range value {
+		if r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
 }

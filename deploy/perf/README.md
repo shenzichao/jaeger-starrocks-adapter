@@ -27,6 +27,7 @@
 
 - WriteBatchMaxSpans, WriteBatchMaxBytes, WriteFlushIntervalMS
 - WriteMaxConcurrency, WriteMaxAttempts, WriteBackoffBaseMS
+- MaintenanceIntervalMinutes, DependencyLateWindowMinutes
 - Stream Load compaction/version metrics (from StarRocks BE/CN)
 
 ## Query Plan Verification

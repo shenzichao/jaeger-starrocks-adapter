@@ -10,9 +10,11 @@ jobs:
   contract-test:
     strategy:
       matrix:
-        # Shared-nothing = allin1 (FE+BE). Shared-data requires a separate
-        # cluster with object storage; add it as a second entry when available.
-        starrocks-mode: [shared-nothing]
+        include:
+          - starrocks-mode: shared-nothing
+            secret-prefix: STARROCKS_SHARED_NOTHING
+          - starrocks-mode: shared-data
+            secret-prefix: STARROCKS_SHARED_DATA
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +39,22 @@ jobs:
         run: go test ./internal/...
       - name: DDL compatibility assertions
         run: go test ./internal/storage/starrocks -run 'TestDDL'
-      # Live contract tests require a running StarRocks. In CI, start one via
-      # Docker and set STARROCKS_HOST. The env-gated tests skip if unset.
-      - name: Contract tests (skip if no StarRocks)
-        run: go test ./test/contract/...
+      - name: Resolve required live StarRocks target
         env:
-          STARROCKS_HOST: ${{ secrets.STARROCKS_HOST }}
-          STARROCKS_MYSQL_PORT: ${{ secrets.STARROCKS_MYSQL_PORT }}
-          STARROCKS_HTTP_PORT: ${{ secrets.STARROCKS_HTTP_PORT }}
+          STARROCKS_HOST_VALUE: ${{ secrets[format('{0}_HOST', matrix.secret-prefix)] }}
+          STARROCKS_MYSQL_PORT_VALUE: ${{ secrets[format('{0}_MYSQL_PORT', matrix.secret-prefix)] }}
+          STARROCKS_HTTP_PORT_VALUE: ${{ secrets[format('{0}_HTTP_PORT', matrix.secret-prefix)] }}
+        run: |
+          test -n "$STARROCKS_HOST_VALUE" || {
+            echo "Missing required ${{ matrix.secret-prefix }}_HOST secret"
+            exit 1
+          }
+          echo "STARROCKS_HOST=$STARROCKS_HOST_VALUE" >> "$GITHUB_ENV"
+          echo "STARROCKS_MYSQL_PORT=$STARROCKS_MYSQL_PORT_VALUE" >> "$GITHUB_ENV"
+          echo "STARROCKS_HTTP_PORT=$STARROCKS_HTTP_PORT_VALUE" >> "$GITHUB_ENV"
+      - name: Live contract tests
+        env:
+          STARROCKS_USER: ${{ secrets[format('{0}_USER', matrix.secret-prefix)] }}
+          STARROCKS_PASSWORD: ${{ secrets[format('{0}_PASSWORD', matrix.secret-prefix)] }}
+          STARROCKS_DATABASE: ${{ secrets[format('{0}_DATABASE', matrix.secret-prefix)] }}
+        run: go test ./test/contract/...

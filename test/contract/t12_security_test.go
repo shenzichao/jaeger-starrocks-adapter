@@ -35,7 +35,7 @@ func TestT12Security(t *testing.T) {
 	}
 	srv, err := server.New(server.Config{
 		GRPCAddr: "127.0.0.1:0", HTTPAddr: "127.0.0.1:0",
-		StarRocks: srCfg, StarRocksSet: true,
+		StarRocks: srCfg, StarRocksSet: true, TrustTenantHeader: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, srv.Start())

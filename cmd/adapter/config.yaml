@@ -2,8 +2,16 @@
 # Copy to config.local.yaml and edit; config.local.yaml is git-ignored.
 grpc:
   addr: ":17271"
+  tls:
+    cert_file: ""
+    key_file: ""
+    # When set, verified client certificates are required (mTLS).
+    ca_file: ""
 http:
   addr: ":14270"
+tenant:
+  # Only enable behind a trusted gateway that strips and injects x-tenant-id.
+  trust_header: false
 starrocks:
   host: "127.0.0.1"
   mysql_port: 9030
@@ -11,3 +19,21 @@ starrocks:
   user: "root"
   password: ""
   database: "jaeger"
+  skip_migrate: false
+  tag_allowlist: []
+  write_batch_max_spans: 1000
+  write_batch_max_bytes: 8388608
+  write_flush_interval_ms: 1000
+  write_max_concurrency: 4
+  write_request_timeout_ms: 30000
+  write_max_attempts: 4
+  write_backoff_base_ms: 100
+  retention_days: 7
+  derived_retention_days: 7
+  maintenance_interval_minutes: 60
+  dependency_late_window_minutes: 60
+  tls_enabled: false
+  tls_ca_file: ""
+  # Add BE/CN hostnames that FE is allowed to redirect Stream Load to.
+  stream_load_redirect_hosts: []
+  stream_load_max_redirects: 5

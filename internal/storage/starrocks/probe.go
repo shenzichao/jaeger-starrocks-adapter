@@ -44,6 +44,7 @@ type Probe struct {
 	sqlCheck SQLCheck
 	client   *http.Client
 	db       *sql.DB
+	initErr  error
 }
 
 type Option func(*Probe)
@@ -57,9 +58,23 @@ func NewProbe(config Config, opts ...Option) *Probe {
 		config: config,
 		client: &http.Client{Timeout: 3 * time.Second},
 	}
+	if config.StarRocksTLSEnabled {
+		tlsConfig, err := starRocksTLSConfig(config)
+		if err != nil {
+			p.initErr = err
+		} else {
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.TLSClientConfig = tlsConfig
+			p.client.Transport = transport
+		}
+	}
 	// The default SQL check reuses one long-lived connection pool rather than
 	// opening a *sql.DB on every probe tick.
-	if db, err := sql.Open("mysql", dsn(config)); err == nil {
+	tlsParameter, tlsErr := mysqlTLSParameter(config)
+	if tlsErr != nil {
+		p.initErr = tlsErr
+	}
+	if db, err := sql.Open("mysql", dsn(config, tlsParameter)); err == nil && p.initErr == nil {
 		p.db = db
 		p.sqlCheck = p.defaultSQLCheck
 	} else {
@@ -81,6 +96,9 @@ func (p *Probe) Close() {
 
 func (p *Probe) Check(ctx context.Context) Result {
 	result := Result{HTTP: HTTPDown, MySQL: MySQLNotChecked}
+	if p.initErr != nil {
+		return result
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.healthURL(), nil)
 	if err != nil {
@@ -112,7 +130,11 @@ func (p *Probe) Check(ctx context.Context) Result {
 }
 
 func (p *Probe) healthURL() string {
-	return fmt.Sprintf("http://%s:%d/api/health", p.config.Host, p.config.HTTPPort)
+	scheme := "http"
+	if p.config.StarRocksTLSEnabled {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s:%d/api/health", scheme, p.config.Host, p.config.HTTPPort)
 }
 
 func (p *Probe) defaultSQLCheck(ctx context.Context) error {
@@ -122,11 +144,8 @@ func (p *Probe) defaultSQLCheck(ctx context.Context) error {
 	return p.db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
 }
 
-func dsn(config Config) string {
-	return fmt.Sprintf(
-		"%s:%s@tcp(%s:%d)/?timeout=3s&readTimeout=10s&parseTime=true&interpolateParams=true",
-		config.User, config.Password, config.Host, config.MySQLPort,
-	)
+func dsn(config Config, tlsParameter string) string {
+	return formatMySQLDSN(config, "", tlsParameter, 3*time.Second, 10*time.Second, 0)
 }
 
 func classifySQLError(err error) MySQLStatus {

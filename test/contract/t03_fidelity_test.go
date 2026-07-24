@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
-	v1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
+	v1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -39,7 +39,7 @@ func t03Setup(t *testing.T) (context.Context, *grpc.ClientConn, func()) {
 	}
 	srv, err := server.New(server.Config{
 		GRPCAddr: "127.0.0.1:0", HTTPAddr: "127.0.0.1:0",
-		StarRocks: srCfg, StarRocksSet: true,
+		StarRocks: srCfg, StarRocksSet: true, TrustTenantHeader: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, srv.Start())

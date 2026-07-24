@@ -14,7 +14,7 @@ import (
 	"github.com/shenzichao/jaeger-starrocks-adapter/internal/storage/starrocks"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
+	_ "google.golang.org/grpc/encoding/gzip"
 	healthpb "google.golang.org/grpc/health"
 	grpchealth "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -38,6 +38,11 @@ type Config struct {
 	GRPCTLSCertFile string
 	GRPCTLSKeyFile  string
 	GRPCTLSCAFile   string // optional: if set, requires client cert (mTLS)
+
+	// TrustTenantHeader is only for deployments where a trusted authenticated
+	// gateway strips and injects x-tenant-id. Without it, client-supplied tenant
+	// metadata is ignored; verified mTLS certificate CN is used when available.
+	TrustTenantHeader bool
 }
 
 type Server struct {
@@ -46,8 +51,10 @@ type Server struct {
 	httpServer   *http.Server
 	httpListener net.Listener
 	health       *apphealth.Health
-	store        *starrocks.Store
+	store        *storageProxy
 	probe        *starrocks.Probe
+	starrocksCfg starrocks.Config
+	grpcHealth   *healthpb.Server
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -60,14 +67,24 @@ func New(cfg Config) (*Server, error) {
 	}
 	httpListener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
+		_ = grpcListener.Close()
 		return nil, fmt.Errorf("listen http: %w", err)
 	}
+	cleanupListeners := true
+	defer func() {
+		if cleanupListeners {
+			_ = grpcListener.Close()
+			_ = httpListener.Close()
+		}
+	}()
 
 	appHealth := apphealth.NewHealth()
 	appHealth.SetLive(true)
 
 	srCfg := cfg.StarRocks
+	var configErr error
 	if vErr := srCfg.Validate(cfg.StarRocksSet); vErr != nil {
+		configErr = vErr
 		switch {
 		case errors.Is(vErr, starrocks.ErrConfigMissing):
 			appHealth.SetConfig(apphealth.ConfigMissing)
@@ -78,21 +95,29 @@ func New(cfg Config) (*Server, error) {
 		appHealth.SetConfig(apphealth.ConfigValid)
 	}
 
-	store, storeErr := starrocks.NewStore(context.Background(), srCfg)
-	if storeErr != nil {
-		// StarRocks not reachable; fall back to a stub store so the process
-		// still serves. The downstream readiness probe reports not-ready.
-		store = starrocks.NewStubStore()
+	var (
+		store    *starrocks.Store
+		storeErr = configErr
+	)
+	if configErr == nil {
+		connectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		store, storeErr = starrocks.NewStore(connectCtx, srCfg)
+		cancel()
 	}
+	storeProxy := newStorageProxy(store, storeErr)
 
 	probe := starrocks.NewProbe(srCfg)
-	handler := NewHandler(store, store, store)
+	handler := NewHandler(storeProxy, storeProxy, storeProxy)
 
-	// T12: optionally enable gRPC TLS.
-	var grpcOpts []grpc.ServerOption
-	if cfg.GRPCTLSCertFile != "" && cfg.GRPCTLSKeyFile != "" {
-		creds, err := credentials.NewServerTLSFromFile(cfg.GRPCTLSCertFile, cfg.GRPCTLSKeyFile)
+	grpcOpts := []grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(tenantUnaryInterceptor(cfg.TrustTenantHeader)),
+		grpc.ChainStreamInterceptor(tenantStreamInterceptor(cfg.TrustTenantHeader)),
+	}
+	if cfg.GRPCTLSCertFile != "" || cfg.GRPCTLSKeyFile != "" || cfg.GRPCTLSCAFile != "" {
+		creds, err := serverTLSCredentials(cfg)
 		if err != nil {
+			probe.Close()
+			storeProxy.Close()
 			return nil, fmt.Errorf("grpc tls: %w", err)
 		}
 		grpcOpts = append(grpcOpts, grpc.Creds(creds))
@@ -104,10 +129,7 @@ func New(cfg Config) (*Server, error) {
 
 	healthServer := healthpb.NewServer()
 	grpchealth.RegisterHealthServer(grpcServer, healthServer)
-	healthServer.SetServingStatus(traceReaderService, grpchealth.HealthCheckResponse_SERVING)
-	healthServer.SetServingStatus(dependencyReaderService, grpchealth.HealthCheckResponse_SERVING)
-	healthServer.SetServingStatus(otlpTraceService, grpchealth.HealthCheckResponse_SERVING)
-	healthServer.SetServingStatus("", grpchealth.HealthCheckResponse_SERVING)
+	setGRPCStorageHealth(healthServer, storeProxy.available())
 	reflection.Register(grpcServer)
 
 	httpServer := &http.Server{
@@ -115,15 +137,19 @@ func New(cfg Config) (*Server, error) {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	return &Server{
+	server := &Server{
 		grpcServer:   grpcServer,
 		grpcListener: grpcListener,
 		httpServer:   httpServer,
 		httpListener: httpListener,
 		health:       appHealth,
-		store:        store,
+		store:        storeProxy,
 		probe:        probe,
-	}, nil
+		starrocksCfg: srCfg,
+		grpcHealth:   healthServer,
+	}
+	cleanupListeners = false
+	return server, nil
 }
 
 func (s *Server) Start() error {
@@ -148,7 +174,46 @@ func (s *Server) Start() error {
 		s.pollDownstream(ctx)
 	}()
 
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.pollMaintenance(ctx)
+	}()
+
 	return nil
+}
+
+func (s *Server) pollMaintenance(ctx context.Context) {
+	interval := time.Duration(s.starrocksCfg.MaintenanceIntervalMinutes) * time.Minute
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	// Retry availability/failures on a short cadence, while successful runs are
+	// governed by the configured interval. This also runs maintenance promptly
+	// after startup or a downstream reconnection.
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	nextRun := time.Time{}
+	run := func(now time.Time) {
+		if !nextRun.IsZero() && now.Before(nextRun) {
+			return
+		}
+		runCtx, cancel := context.WithTimeout(ctx, interval)
+		result, err := s.store.RunMaintenance(runCtx, now)
+		cancel()
+		if err == nil && len(result.Errors) == 0 {
+			nextRun = now.Add(interval)
+		}
+	}
+	run(time.Now())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			run(now)
+		}
+	}
 }
 
 func (s *Server) GRPCAddr() string {
@@ -197,7 +262,31 @@ func (s *Server) pollDownstream(ctx context.Context) {
 }
 
 func (s *Server) checkDownstream() {
-	s.health.SetDownstream(downstreamStatus(s.probe.Check(context.Background())))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	result := s.probe.Check(ctx)
+	if result.Ready && !s.store.available() && s.health.Status().Config == apphealth.ConfigValid {
+		store, err := starrocks.NewStore(ctx, s.starrocksCfg)
+		if err != nil {
+			result.Ready = false
+			result.MySQL = starrocks.MySQLNotReady
+		} else {
+			s.store.install(store)
+		}
+	}
+	s.health.SetDownstream(downstreamStatus(result))
+	setGRPCStorageHealth(s.grpcHealth, result.Ready && s.store.available())
+}
+
+func setGRPCStorageHealth(server *healthpb.Server, serving bool) {
+	state := grpchealth.HealthCheckResponse_NOT_SERVING
+	if serving {
+		state = grpchealth.HealthCheckResponse_SERVING
+	}
+	server.SetServingStatus(traceReaderService, state)
+	server.SetServingStatus(dependencyReaderService, state)
+	server.SetServingStatus(otlpTraceService, state)
+	server.SetServingStatus("", state)
 }
 
 func downstreamStatus(r starrocks.Result) apphealth.DownstreamStatus {
